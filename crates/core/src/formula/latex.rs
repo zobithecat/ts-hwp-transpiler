@@ -30,6 +30,7 @@ pub fn to_latex(script: &str) -> String {
         tokens: &tokens,
         src: trimmed,
         pos: 0,
+        upright: false,
     };
     p.parse_seq(Stop::Eof)
 }
@@ -38,6 +39,9 @@ struct Translator<'a> {
     tokens: &'a [Token],
     src: &'a str,
     pos: usize,
+    /// Inside `rm {…}`: a run of letters is upright there, and wrapping
+    /// it in `\mathit` would slant it again (`NH _{3}`).
+    upright: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,6 +130,7 @@ impl<'a> Translator<'a> {
             TokenKind::Amp => "&".into(),
             TokenKind::RowSep => " \\\\ ".into(),
             TokenKind::Number(n) => n,
+            TokenKind::Ident(id) if self.upright => id,
             TokenKind::Ident(id) => escape_ident(&id),
             TokenKind::Greek(g) => greek_to_latex(g),
             TokenKind::Operator(op) => op_to_latex(op).into(),
@@ -167,6 +172,10 @@ impl<'a> Translator<'a> {
             Keyword::Int => self.big_op("\\int"),
             Keyword::Lim => self.lim_op(),
             Keyword::Matrix => self.matrix("pmatrix"),
+            Keyword::PMatrix => self.matrix("pmatrix"),
+            Keyword::BMatrix => self.matrix("bmatrix"),
+            Keyword::DMatrix => self.matrix("vmatrix"),
+            Keyword::Cases => self.matrix("cases"),
             Keyword::Pile => self.matrix("matrix"),
             Keyword::Left => {
                 let delim = self.consume_delim();
@@ -185,7 +194,12 @@ impl<'a> Translator<'a> {
             Keyword::Vector => format!("\\vec{}", self.parse_arg()),
             Keyword::Overline => format!("\\overline{}", self.parse_arg()),
             Keyword::Underline => format!("\\underline{}", self.parse_arg()),
-            Keyword::Rm => format!("\\mathrm{}", self.parse_arg()),
+            Keyword::Rm => {
+                let outer = std::mem::replace(&mut self.upright, true);
+                let arg = self.parse_arg();
+                self.upright = outer;
+                format!("\\mathrm{{{}}}", strip_outer_braces(&arg))
+            }
             Keyword::Bf => format!("\\mathbf{}", self.parse_arg()),
             Keyword::It => format!("\\mathit{}", self.parse_arg()),
             Keyword::Sin => "\\sin".into(),
@@ -198,6 +212,8 @@ impl<'a> Translator<'a> {
             Keyword::Cdots => "\\cdots".into(),
             Keyword::Ldots => "\\ldots".into(),
             Keyword::Vdots => "\\vdots".into(),
+            Keyword::Ddots => "\\ddots".into(),
+            Keyword::Circ => "\\circ".into(),
             Keyword::Approx => "\\approx".into(),
             Keyword::Equiv => "\\equiv".into(),
             Keyword::Sim => "\\sim".into(),
@@ -205,6 +221,7 @@ impl<'a> Translator<'a> {
             Keyword::Partial => "\\partial".into(),
             Keyword::Nabla => "\\nabla".into(),
             Keyword::LArrow => "\\leftarrow".into(),
+            Keyword::RArrow => "\\rightarrow".into(),
             Keyword::LRArrow => "\\leftrightarrow".into(),
             // FROM / TO only appear as modifiers on big ops; if
             // they're seen standalone, treat as idents so the output
@@ -460,6 +477,21 @@ mod tests {
     fn empty_script_yields_empty_latex() {
         assert_eq!(to_latex(""), "");
         assert_eq!(to_latex("   "), "");
+    }
+
+    /// Scripts as Hangul saves them (readasoft/hwp-samples).
+    #[test]
+    fn hangul_dialect() {
+        for (script, latex) in [
+            ("A = pmatrix {1 & 2 # 3 & 4}", r"A = \begin{pmatrix} 1 & 2  \\  3 & 4 \end{pmatrix}"),
+            ("dmatrix {a # b}", r"\begin{vmatrix} a  \\  b \end{vmatrix}"),
+            ("cases {x = 1 # y = 2}", r"\begin{cases} x = 1  \\  y = 2 \end{cases}"),
+            ("rm {NH _{3} <-> Na ^{+}}", r"\mathrm{NH_{3} \leftrightarrow Na^{+}}"),
+            ("lim _{x -> 0} x", r"\lim_{x \rightarrow 0} x"),
+            ("DELTA G = E ^{circ}", r"\Delta G = E^{\circ}"),
+        ] {
+            assert_eq!(to_latex(script), latex, "{script}");
+        }
     }
 
     #[test]

@@ -61,6 +61,10 @@ pub enum Keyword {
     Int,
     Lim,
     Matrix,
+    PMatrix,
+    BMatrix,
+    DMatrix,
+    Cases,
     Pile,
     Left,
     Right,
@@ -86,6 +90,8 @@ pub enum Keyword {
     Cdots,
     Ldots,
     Vdots,
+    Ddots,
+    Circ,
     Approx,
     Equiv,
     Sim,
@@ -93,6 +99,7 @@ pub enum Keyword {
     Partial,
     Nabla,
     LArrow,
+    RArrow,
     LRArrow,
 }
 
@@ -205,15 +212,19 @@ impl<'a> Lexer<'a> {
             b']' => self.single(TokenKind::RBracket, start),
             b'&' => self.single(TokenKind::Amp, start),
             b'#' => {
-                if self.bytes.get(self.pos + 1) == Some(&b'#') {
-                    self.pos += 2;
-                    self.tok(TokenKind::RowSep, start)
-                } else {
-                    // Lone `#` is illegal in the HML grammar — pass through
-                    // as a delimiter so the parser can surface a diagnostic.
-                    self.pos += 1;
-                    self.tok(TokenKind::DelimChar('#'), start)
-                }
+                // Hangul itself writes one `#` between rows; the HML
+                // grammar this lexer started from writes two.
+                let twice = self.bytes.get(self.pos + 1) == Some(&b'#');
+                self.pos += 1 + twice as usize;
+                self.tok(TokenKind::RowSep, start)
+            }
+            b'<' if self.src[self.pos..].starts_with("<->") => {
+                self.pos += 3;
+                self.tok(TokenKind::Keyword(Keyword::LRArrow), start)
+            }
+            b'-' if self.src[self.pos..].starts_with("->") => {
+                self.pos += 2;
+                self.tok(TokenKind::Keyword(Keyword::RArrow), start)
             }
             b'+' | b'-' | b'*' | b'/' | b'=' | b'<' | b'>' | b'!' => self.lex_op(start),
             b'0'..=b'9' | b'.' => self.lex_number(start),
@@ -334,6 +345,10 @@ fn classify_keyword(w: &str) -> Option<Keyword> {
         "int" => Int,
         "lim" => Lim,
         "matrix" => Matrix,
+        "pmatrix" => PMatrix,
+        "bmatrix" => BMatrix,
+        "dmatrix" => DMatrix,
+        "cases" => Cases,
         "pile" => Pile,
         "left" => Left,
         "right" => Right,
@@ -359,6 +374,8 @@ fn classify_keyword(w: &str) -> Option<Keyword> {
         "cdots" => Cdots,
         "ldots" => Ldots,
         "vdots" => Vdots,
+        "ddots" => Ddots,
+        "circ" => Circ,
         "approx" => Approx,
         "equiv" => Equiv,
         "sim" => Sim,
@@ -366,6 +383,7 @@ fn classify_keyword(w: &str) -> Option<Keyword> {
         "partial" => Partial,
         "nabla" => Nabla,
         "leftarrow" => LArrow,
+        "rightarrow" => RArrow,
         "leftrightarrow" => LRArrow,
         _ => return None,
     })
@@ -398,17 +416,17 @@ fn classify_greek(w: &str) -> Option<Greek> {
         "chi" => Chi,
         "psi" => Psi,
         "omega" => Omega,
-        "Gamma" => CapGamma,
-        "Delta" => CapDelta,
-        "Theta" => CapTheta,
-        "Lambda" => CapLambda,
-        "Xi" => CapXi,
-        "Pi" => CapPi,
-        "Sigma" => CapSigma,
-        "Upsilon" => CapUpsilon,
-        "Phi" => CapPhi,
-        "Psi" => CapPsi,
-        "Omega" => CapOmega,
+        "Gamma" | "GAMMA" => CapGamma,
+        "Delta" | "DELTA" => CapDelta,
+        "Theta" | "THETA" => CapTheta,
+        "Lambda" | "LAMBDA" => CapLambda,
+        "Xi" | "XI" => CapXi,
+        "Pi" | "PI" => CapPi,
+        "Sigma" | "SIGMA" => CapSigma,
+        "Upsilon" | "UPSILON" => CapUpsilon,
+        "Phi" | "PHI" => CapPhi,
+        "Psi" | "PSI" => CapPsi,
+        "Omega" | "OMEGA" => CapOmega,
         _ => return None,
     })
 }
