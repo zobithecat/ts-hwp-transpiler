@@ -28,7 +28,21 @@
 //! FIGURE[id=fig-3,bin_id=3,width_mm=84,height_mm=52,caption_ref=cap-fig-3]
 //! CAPTION[id=cap-fig-3,for=fig-3]
 //! TEXT: 시스템 전체 아키텍처
+//!
+//! PARAGRAPH[id=par-s0-p4,para_shape=0,char_shape=0]
+//! TEXT: 총예산 ￼ 원
+//!
+//! EQUATION[id=eqn-s0-p4-c0,font=HancomEQN,size_hwpu=1000,…]
+//! SCRIPT: 3 over 4
+//! LATEX: \frac{3}{4}
+//!
+//! TEXTBOX[id=box-s0-p4-c1,shell=…]
+//! TEXT[par-s0-p4-c1-b0-p0,para_shape=2,char_shape=12]: 직인
+//! END TEXTBOX[box-s0-p4-c1]
 //! ```
+//!
+//! EQUATION and TEXTBOX belong to the paragraph before them; the k-th
+//! U+FFFC in its text marks the k-th one's place in the sentence.
 //!
 //! **ID scheme** — purely positional, not derived from HWP5's
 //! `instance_id` (empirically many 한컴 documents assign the same
@@ -51,7 +65,7 @@
 
 use hwp_transpiler_core::ir::{
     CharShape, ControlKind, EquationControl, IrDocument, Paragraph, PictureControl, TableCell,
-    TableControl,
+    TableControl, TextBoxControl,
 };
 use hwp_transpiler_core::semantics::{
     CellRole, DocInfoResolver, TableDomain, VisualExtract, classify_roles,
@@ -115,6 +129,15 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
         ));
     }
     out.push('\n');
+    // `objects=N` counts a section's equations and text boxes. It tells
+    // the importer that this export lists them at all: files written
+    // before it did must not look as if someone had deleted them.
+    let objects: Vec<usize> = doc
+        .sections
+        .iter()
+        .map(|s| crate::inline_objects::count(&s.paragraphs))
+        .collect();
+    let has_objects = objects.iter().any(|&n| n > 0);
     let mut pages = super::pages::PageMarkers::new(doc, opts.page_markers);
     for (si, section) in doc.sections.iter().enumerate() {
         // Carry the source `<hp:secPr>` verbatim (base64 — it's XML,
@@ -135,7 +158,12 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
             .or(hwp5_sec_pr.as_deref())
             .map(|xml| format!(",sec_pr={}", STANDARD.encode(xml)))
             .unwrap_or_default();
-        line(&mut out, &format!("SECTION[id=sec-{si}{sec_pr_attr}]"));
+        let objects_attr = if has_objects {
+            format!(",objects={}", objects[si])
+        } else {
+            String::new()
+        };
+        line(&mut out, &format!("SECTION[id=sec-{si}{objects_attr}{sec_pr_attr}]"));
         out.push('\n');
         for (pi, para) in section.paragraphs.iter().enumerate() {
             let par_path = format!("s{si}-p{pi}");
@@ -286,7 +314,9 @@ fn escape_text(s: &str) -> String {
 ///
 /// Whitespace is kept as authored: forms indent with leading spaces
 /// and pad with runs of them, so trimming or squeezing moves every
-/// line break. Object anchors and soft hyphens are dropped. Run starts
+/// line break. Soft hyphens are dropped, and so are object anchors but
+/// for those of equations and text boxes: their U+FFFC says where in
+/// the sentence the record that follows belongs. Run starts
 /// are stored in raw PARA_TEXT units (a tab or anchor takes 8); they
 /// are mapped to UTF-16 offsets in the returned text.
 fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>) {
@@ -300,11 +330,15 @@ fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>) {
     // UTF-16 offset in `para.text` → offset in `text`.
     let mut dst_at = Vec::with_capacity(para.text.len() + 1);
     let mut dst = 0u32;
+    let marks: Vec<u32> = crate::inline_objects::offsets(para).iter().map(|o| o.1).collect();
+    let mut src = 0u32;
     for c in para.text.chars() {
+        let kept_mark = c == '\u{FFFC}' && marks.contains(&src);
+        src += c.len_utf16() as u32;
         for _ in 0..c.len_utf16() {
             dst_at.push(dst);
         }
-        if matches!(c, '\u{FFFC}' | '\u{00AD}') {
+        if matches!(c, '\u{FFFC}' | '\u{00AD}') && !kept_mark {
             continue;
         }
         let c = super::markdown::translate_pua_bullet(c).unwrap_or(c);
@@ -326,7 +360,9 @@ fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>) {
             _ => runs.push((at, r.char_shape_id)),
         }
     }
-    if text.trim().is_empty() {
+    // Marks alone say nothing the records' order doesn't, unless the
+    // character shape changes between them.
+    if text.trim().is_empty() || (runs.len() < 2 && text.chars().all(|c| c == '\u{FFFC}')) {
         text.clear();
     }
     (text, runs)
@@ -413,7 +449,8 @@ fn emit_paragraph(
         out.push('\n');
     }
 
-    for (ci, c) in para.controls.iter().enumerate() {
+    for ci in emit_order(para, has_text) {
+        let c = &para.controls[ci];
         let ctrl_path = format!("{path}-c{ci}");
         match &c.kind {
             ControlKind::Table(t) => {
@@ -425,9 +462,51 @@ fn emit_paragraph(
             ControlKind::Equation(eq) => {
                 emit_equation(eq, out, &ctrl_path);
             }
+            ControlKind::TextBox(b) => {
+                emit_text_box(doc, b, out, llm, &ctrl_path, carry_lineseg);
+            }
             _ => {}
         }
     }
+}
+
+/// Order to write a paragraph's controls in. EQUATION and TEXTBOX
+/// records attach to the paragraph written last, whereas a table or
+/// picture becomes a paragraph of its own on import. So the former go
+/// first — except after a bare PARAGRAPH record, which the table or
+/// picture takes for its own anchor.
+fn emit_order(para: &Paragraph, after_text: bool) -> Vec<usize> {
+    let inline = |i: &usize| crate::inline_objects::is_inline_object(&para.controls[*i]);
+    let mut order: Vec<usize> = (0..para.controls.len()).collect();
+    order.sort_by_key(|i| inline(i) != after_text);
+    order
+}
+
+/// TEXTBOX record: the box's paragraphs as `TEXT[…]` lines, the way a
+/// CELL holds its own, closed by `END TEXTBOX`. `shell` is the shape
+/// around the text. A group's second and later texts each start with a
+/// `TEXTBOX_BODY` line.
+fn emit_text_box(
+    doc: &IrDocument,
+    b: &TextBoxControl,
+    out: &mut String,
+    llm: &LlmOptions,
+    path: &str,
+    carry_lineseg: bool,
+) {
+    let id = format!("box-{path}");
+    line(out, &format!(
+        "TEXTBOX[id={id},shell={}]",
+        crate::inline_objects::encode_shell(&b.shell)
+    ));
+    for (i, body) in b.bodies.iter().enumerate() {
+        if i > 0 {
+            line(out, &format!("TEXTBOX_BODY[id={id}-b{i}]"));
+        }
+        emit_inner_paragraphs(doc, body, out, llm, &format!("{path}-b{i}"), carry_lineseg);
+    }
+    line(out, &format!("END TEXTBOX[{id}]"));
+    out.push('\n');
 }
 
 fn emit_table(
@@ -689,12 +768,26 @@ fn emit_cell(
     }
     header.push(']');
     line(out, &header);
+    emit_inner_paragraphs(doc, &cell.paragraphs, out, llm, path, carry_lineseg);
+}
 
-    for (pi, p) in cell.paragraphs.iter().enumerate() {
+/// Paragraphs inside a container (table cell, text box).
+fn emit_inner_paragraphs(
+    doc: &IrDocument,
+    paragraphs: &[Paragraph],
+    out: &mut String,
+    llm: &LlmOptions,
+    path: &str,
+    carry_lineseg: bool,
+) {
+    for (pi, p) in paragraphs.iter().enumerate() {
         let (text, runs) = llm_text(p);
         let inner_par_path = format!("{path}-p{pi}");
         let has_ctrl = !p.controls.is_empty();
-        if !text.is_empty() || !has_ctrl {
+        // An equation or text box needs the TEXT record even when
+        // there's no text: it is the paragraph they attach to.
+        let has_inline = p.controls.iter().any(crate::inline_objects::is_inline_object);
+        if !text.is_empty() || !has_ctrl || has_inline {
             // Stamp `para_shape` / `char_shape` on cell text records
             // too. Cell paragraphs aren't routed through the top-
             // level PARAGRAPH path so the only place to carry the
@@ -726,14 +819,15 @@ fn emit_cell(
                 text = escape_text(&text),
             ));
         }
-        for (ci, ctrl) in p.controls.iter().enumerate() {
+        for ci in emit_order(p, true) {
+            let ctrl = &p.controls[ci];
             let inner_ctrl_path = format!("{inner_par_path}-c{ci}");
             match &ctrl.kind {
                 ControlKind::Table(nested) => {
                     // A cell paragraph that only anchors a table has
                     // no TEXT record to carry its shape ids; hang them
                     // on the nested TABLE instead.
-                    let anchor = text.is_empty().then(|| {
+                    let anchor = (text.is_empty() && !has_inline).then(|| {
                         let cs = p.char_shape_runs.first().map_or(0, |r| r.char_shape_id);
                         (p.header.para_shape_id, cs)
                     });
@@ -746,6 +840,9 @@ fn emit_cell(
                 }
                 ControlKind::Equation(eq) => {
                     emit_equation(eq, out, &inner_ctrl_path);
+                }
+                ControlKind::TextBox(b) => {
+                    emit_text_box(doc, b, out, llm, &inner_ctrl_path, carry_lineseg);
                 }
                 _ => {}
             }
@@ -768,12 +865,28 @@ fn emit_equation(eq: &EquationControl, out: &mut String, path: &str) {
     let eqn_id = format!("eqn-{path}");
     let mut header = format!("EQUATION[id={eqn_id}");
     if let Some(font) = &eq.font {
-        if !font.is_empty() {
+        if attr_safe(font) {
             header.push_str(&format!(",font={font}"));
         }
     }
     if eq.size_hwpu > 0 {
         header.push_str(&format!(",size_hwpu={}", eq.size_hwpu));
+    }
+    // The rest only matters to the way back; left out when unset.
+    if eq.baseline != 0 {
+        header.push_str(&format!(",base={}", eq.baseline));
+    }
+    if eq.color != 0 {
+        header.push_str(&format!(",color={}", eq.color));
+    }
+    if let Some(version) = eq.version.as_deref().filter(|v| attr_safe(v)) {
+        header.push_str(&format!(",version={version}"));
+    }
+    if eq.line_mode {
+        header.push_str(",line=1");
+    }
+    if let Some(l) = &eq.layout {
+        header.push_str(&format!(",layout={}", crate::inline_objects::layout_attr(l)));
     }
     header.push(']');
     line(out, &header);
@@ -795,6 +908,11 @@ fn emit_equation(eq: &EquationControl, out: &mut String, path: &str) {
         }
     }
     out.push('\n');
+}
+
+/// Can `v` stand as an attribute value? Records have no escaping.
+fn attr_safe(v: &str) -> bool {
+    !v.is_empty() && !v.contains([',', ']', '\n', '\r'])
 }
 
 fn emit_figure(pic: &PictureControl, caption_text: Option<&str>, out: &mut String) {
@@ -1530,6 +1648,7 @@ mod tests {
                     script: script.into(),
                     font: font.map(|f| f.into()),
                     size_hwpu,
+                    ..EquationControl::default()
                 }),
                 ..Default::default()
             }],
@@ -1589,6 +1708,7 @@ mod tests {
                     script: "over{1}{2}".into(),
                     font: None,
                     size_hwpu: 0,
+                    ..EquationControl::default()
                 }),
                 ..Default::default()
             }],

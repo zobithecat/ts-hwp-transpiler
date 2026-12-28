@@ -218,6 +218,8 @@ pub fn to_markdown_with(doc: &IrDocument, opts: &MdOptions) -> String {
     if opts.llm.is_some() {
         return super::markdown_llm::to_llm_markdown(doc, opts);
     }
+    let with_math = crate::inline_objects::with_sentence_math(doc);
+    let doc = with_math.as_ref().unwrap_or(doc);
     let mut out = String::new();
     // Format header so the importer can dispatch deterministically
     // back into the human-Markdown branch even if the document
@@ -287,9 +289,40 @@ fn emit_paragraph(
                 emit_picture(doc, p, c.caption_text.as_deref(), out, opts, *picture_counter);
             }
             ControlKind::Equation(eq) => emit_equation(eq, out),
+            ControlKind::TextBox(b) if b.bodies.iter().flatten().any(has_content) => {
+                out.push_str("<!-- text box -->\n\n");
+                for p in b.bodies.iter().flatten() {
+                    emit_paragraph(doc, p, out, depth, opts, picture_counter);
+                }
+                out.push_str("<!-- /text box -->\n\n");
+            }
             _ => {}
         }
     }
+}
+
+/// Does a paragraph show anything the plain text test would miss?
+/// Pictures and tables are left to the callers that care.
+fn has_content(p: &Paragraph) -> bool {
+    !clean_text(&p.text).is_empty()
+        || p.controls.iter().any(|c| match &c.kind {
+            ControlKind::Equation(_) => true,
+            ControlKind::TextBox(b) => b.bodies.iter().flatten().any(has_content),
+            _ => false,
+        })
+}
+
+/// A paragraph's text followed by that of the text boxes hanging in
+/// it, one entry per paragraph, empty ones dropped.
+fn text_with_boxes(p: &Paragraph) -> Vec<String> {
+    let mut lines = vec![clean_text(&p.text).replace('\n', " ")];
+    for c in &p.controls {
+        if let ControlKind::TextBox(b) = &c.kind {
+            lines.extend(b.bodies.iter().flatten().flat_map(text_with_boxes));
+        }
+    }
+    lines.retain(|l| !l.is_empty());
+    lines
 }
 
 /// Emit one equation as its own block. Runs the HWP equation script
@@ -568,7 +601,7 @@ fn try_table_as_passage(t: &TableControl) -> Option<String> {
     let non_empty: Vec<&TableCell> = t
         .cells
         .iter()
-        .filter(|c| c.paragraphs.iter().any(|p| !clean_text(&p.text).is_empty()))
+        .filter(|c| c.paragraphs.iter().any(has_content))
         .collect();
     if non_empty.len() != 1 {
         return None;
@@ -648,7 +681,7 @@ fn try_table_as_heading(t: &TableControl) -> Option<(u8, String)> {
     let non_empty: Vec<&TableCell> = t
         .cells
         .iter()
-        .filter(|c| c.paragraphs.iter().any(|p| !clean_text(&p.text).is_empty()))
+        .filter(|c| c.paragraphs.iter().any(has_content))
         .collect();
     if non_empty.len() != 1 {
         return None;
@@ -739,15 +772,15 @@ fn try_build_md_grid(t: &TableControl) -> Option<Vec<Vec<String>>> {
         // GFM grid can't host nested blocks; pictures, nested tables,
         // and equations all force the bullet path so their structure
         // (fenced blocks, figures, child tables) survives.
-        for p in &cell.paragraphs {
-            for ctrl in &p.controls {
-                if matches!(
-                    &ctrl.kind,
-                    ControlKind::Table(_) | ControlKind::Picture(_) | ControlKind::Equation(_)
-                ) {
-                    return None;
-                }
-            }
+        fn needs_block(p: &Paragraph) -> bool {
+            p.controls.iter().any(|c| match &c.kind {
+                ControlKind::Table(_) | ControlKind::Picture(_) | ControlKind::Equation(_) => true,
+                ControlKind::TextBox(b) => b.bodies.iter().flatten().any(needs_block),
+                ControlKind::Unknown { .. } => false,
+            })
+        }
+        if cell.paragraphs.iter().any(needs_block) {
+            return None;
         }
         let text = cell_text_inline(cell);
         if grid[r][c].replace(text).is_some() {
@@ -806,6 +839,12 @@ fn cell_text_inline(cell: &TableCell) -> String {
             text.push(' ');
         }
         text.push_str(&clean_text(&p.text));
+        for line in text_with_boxes(p).iter().skip(!clean_text(&p.text).is_empty() as usize) {
+            if !text.is_empty() && !text.ends_with(' ') {
+                text.push(' ');
+            }
+            text.push_str(line);
+        }
     }
     text.replace('|', "\\|").replace('\n', " ")
 }
@@ -937,7 +976,21 @@ fn emit_cell_line(
     // spaces deeper than the bullet itself so Markdown associates them
     // with the parent list item.
     let child_indent = format!("{indent}  ");
-    for p in &cell.paragraphs {
+    emit_cell_blocks(doc, &cell.paragraphs, out, &child_indent, depth, opts, picture_counter);
+}
+
+/// Tables, pictures and equations hanging in a cell's paragraphs, or in
+/// a text box there (its text is already on the cell's own line).
+fn emit_cell_blocks(
+    doc: &IrDocument,
+    paragraphs: &[Paragraph],
+    out: &mut String,
+    child_indent: &str,
+    depth: usize,
+    opts: &MdOptions,
+    picture_counter: &mut u32,
+) {
+    for p in paragraphs {
         for c in &p.controls {
             match &c.kind {
                 ControlKind::Table(nested) => {
@@ -949,7 +1002,7 @@ fn emit_cell_line(
                 ControlKind::Picture(pic) => {
                     *picture_counter += 1;
                     emit_picture_bullet(
-                        &child_indent,
+                        child_indent,
                         doc,
                         pic,
                         c.caption_text.as_deref(),
@@ -959,7 +1012,14 @@ fn emit_cell_line(
                     );
                 }
                 ControlKind::Equation(eq) => {
-                    emit_equation_bullet(&child_indent, eq, out);
+                    emit_equation_bullet(child_indent, eq, out);
+                }
+                ControlKind::TextBox(b) => {
+                    for body in &b.bodies {
+                        emit_cell_blocks(
+                            doc, body, out, child_indent, depth, opts, picture_counter,
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1007,8 +1067,7 @@ fn is_simple_empty_cell(cell: &TableCell) -> bool {
 fn cell_text_lines(cell: &TableCell) -> Vec<String> {
     cell.paragraphs
         .iter()
-        .map(|p| clean_text(&p.text).replace('\n', " "))
-        .filter(|s| !s.is_empty())
+        .flat_map(text_with_boxes)
         .collect()
 }
 
@@ -2019,6 +2078,7 @@ mod tests {
                 script: script.into(),
                 font: None,
                 size_hwpu: 0,
+                ..EquationControl::default()
             }),
             ..Default::default()
         }

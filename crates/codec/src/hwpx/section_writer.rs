@@ -30,7 +30,7 @@ use std::collections::HashMap;
 
 use hwp_transpiler_core::ir::{
     BinaryEntry, CharShapeRun, ControlKind, IrDocument, IrError, Paragraph, PictureControl,
-    Section, TableCell, TableControl,
+    Section, TableCell, TableControl, TextBoxControl,
 };
 
 /// Bin-id → manifest item stem lookup. Built once at write start
@@ -112,8 +112,12 @@ impl ShapeRefBounds {
             }
         }
         for ctrl in &mut p.controls {
-            if let ControlKind::Table(t) = &mut ctrl.kind {
-                self.clamp_table(t);
+            match &mut ctrl.kind {
+                ControlKind::Table(t) => self.clamp_table(t),
+                ControlKind::TextBox(b) => {
+                    b.bodies.iter_mut().flatten().for_each(|p| self.clamp_paragraph(p))
+                }
+                _ => {}
             }
         }
     }
@@ -403,7 +407,10 @@ fn emit_paragraph(
     if para.char_shape_runs.is_empty() {
         // No style info captured — emit one run with default style
         // and hang every control off it so nested tables survive.
-        emit_run_with_range(para, out, 0, None, para.controls.len(), bin_lookup);
+        let text: Vec<u16> = para.text.encode_utf16().collect();
+        let range = (0, text.len() as u32, text.as_slice());
+        let inline = crate::inline_objects::offsets(para);
+        emit_run_with_range(para, out, 0, range, true, &inline, bin_lookup);
     } else {
         emit_paragraph_as_split_runs(para, out, bin_lookup);
     }
@@ -441,6 +448,8 @@ fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: 
         Some(map) => map.get(raw as usize).copied().unwrap_or(total),
         None => raw,
     };
+    let inline = crate::inline_objects::offsets(para);
+    let mut placed = 0;
     for (i, run) in para.char_shape_runs.iter().enumerate() {
         let end = para
             .char_shape_runs
@@ -448,44 +457,46 @@ fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: 
             .map(|r| at(r.start))
             .unwrap_or(total);
         let is_last = i + 1 == para.char_shape_runs.len();
+        // Objects anchored in this run; the last one takes what's left.
+        let upto = if is_last {
+            inline.len()
+        } else {
+            placed + inline[placed..].iter().take_while(|(_, o)| *o < end).count()
+        };
         emit_run_with_range(
             para,
             out,
             run.char_shape_id,
-            Some((at(run.start), end, &text_u16)),
-            if is_last { para.controls.len() } else { 0 },
+            (at(run.start), end, &text_u16),
+            is_last,
+            &inline[placed..upto],
             bin_lookup,
         );
+        placed = upto;
     }
 }
 
-/// Emit a single `<hp:run>`. `range` is the `(start, end, full_utf16)`
-/// tuple when we're splitting the paragraph across multiple shape
-/// runs; `None` means the run covers the entire paragraph text.
-/// `control_limit` bounds how many of `para.controls` this run takes
-/// — nonzero only on the final run of a paragraph so controls
-/// aren't emitted multiple times.
+/// Emit a single `<hp:run>` over `range`, the `(start, end,
+/// full_utf16)` slice of the paragraph it covers. `is_last` marks the
+/// paragraph's final run, which carries its tables and pictures.
+/// `inline` lists the equations and text boxes anchored in this run
+/// (control index, offset), written between the text around them.
 fn emit_run_with_range(
     para: &Paragraph,
     out: &mut String,
     char_shape_id: u32,
-    range: Option<(u32, u32, &[u16])>,
-    control_limit: usize,
+    range: (u32, u32, &[u16]),
+    is_last: bool,
+    inline: &[(usize, u32)],
     bin_lookup: &BinLookup,
 ) {
     out.push_str(&format!(r#"<hp:run charPrIDRef="{char_shape_id}">"#));
 
-    let slice_text: String = match range {
-        Some((start, end, full_utf16)) => {
-            let s = start as usize;
-            let e = (end as usize).min(full_utf16.len());
-            if s < e {
-                String::from_utf16_lossy(&full_utf16[s..e])
-            } else {
-                String::new()
-            }
-        }
-        None => para.text.clone(),
+    let (start, end, full_utf16) = range;
+    let slice = |from: u32, to: u32| {
+        let s = from as usize;
+        let e = (to as usize).min(full_utf16.len());
+        if s < e { String::from_utf16_lossy(&full_utf16[s..e]) } else { String::new() }
     };
 
     // Real HWPX puts inline controls (`<hp:pic>` / `<hp:tbl>`) *before*
@@ -494,25 +505,36 @@ fn emit_run_with_range(
     // controls — they must NOT round-trip into the output, otherwise
     // Hancom viewers render the literal "obj" glyph and the picture
     // ends up double-stamped or visually broken.
-    if control_limit > 0 {
-        let take = control_limit.min(para.controls.len());
-        for ctrl in para.controls.iter().take(take) {
+    if is_last {
+        for ctrl in &para.controls {
             match &ctrl.kind {
                 ControlKind::Table(t) => emit_table(t, out, bin_lookup),
                 ControlKind::Picture(p) => emit_picture(p, out, bin_lookup),
-                // Equations / unknown gsos round-trip through
-                // unknown_streams for now; the writer doesn't know
-                // how to reconstruct their XML yet, so they drop
-                // silently. Documented gap.
+                // Equations and text boxes go into the text below.
+                // Shapes without text have no XML form here yet and
+                // drop silently. Documented gap.
                 _ => {}
             }
         }
     }
 
-    let visible_text: String = slice_text.chars().filter(|c| *c != '\u{FFFC}').collect();
-    if !visible_text.is_empty() {
-        emit_text_with_linebreaks(&visible_text, out);
+    let emit_text = |text: String, out: &mut String| {
+        let visible_text: String = text.chars().filter(|c| *c != '\u{FFFC}').collect();
+        if !visible_text.is_empty() {
+            emit_text_with_linebreaks(&visible_text, out);
+        }
+    };
+    let mut from = start;
+    for (ctrl, at) in inline {
+        emit_text(slice(from, *at), out);
+        from = from.max(*at);
+        match &para.controls[*ctrl].kind {
+            ControlKind::Equation(eq) => super::shape::emit_equation(eq, out),
+            ControlKind::TextBox(b) => emit_text_box(b, out, bin_lookup),
+            _ => {}
+        }
     }
+    emit_text(slice(from, end), out);
 
     out.push_str("</hp:run>");
 }
@@ -743,6 +765,29 @@ fn emit_cell(cell: &TableCell, out: &mut String, bin_lookup: &BinLookup, hwp5_so
     out.push_str("</hp:tc>");
 }
 
+/// Emit a text box: its shell with the paragraphs put back in. A shell
+/// that doesn't fit the bodies (hand-written Markdown) is replaced by
+/// a plain box, so the text is never the part that goes missing.
+fn emit_text_box(b: &TextBoxControl, out: &mut String, bin_lookup: &BinLookup) {
+    let default;
+    let shell = if b.shell.len() == b.bodies.len() + 1 {
+        &b.shell
+    } else {
+        let mut s = super::shape::default_shell();
+        for _ in 1..b.bodies.len() {
+            s.insert(1, String::new());
+        }
+        default = s;
+        &default
+    };
+    for (i, part) in shell.iter().enumerate() {
+        out.push_str(part);
+        for (k, p) in b.bodies.get(i).into_iter().flatten().enumerate() {
+            emit_paragraph(p, out, k as u32, bin_lookup, None);
+        }
+    }
+}
+
 /// Emit `<hp:pic>` for a `PictureControl`. The IR carries only the
 /// minimum (`bin_id`, `width_hwpu`, `height_hwpu`); we fill in the
 /// rest of the children with the defaults observed on Hancom-authored
@@ -809,7 +854,7 @@ fn emit_picture(pic: &PictureControl, out: &mut String, bin_lookup: &BinLookup) 
     ));
 }
 
-fn escape_xml(s: &str) -> String {
+pub(super) fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

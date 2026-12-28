@@ -17,10 +17,11 @@ use std::vec::IntoIter;
 
 use hwp_transpiler_core::ir::{
     ControlKind, IrError, Paragraph, PictureControl, Record, Section, TableControl,
+    TextBoxControl,
 };
 
 use super::{
-    ctrl_header, doc_info, gso_picture, list_header, page_def, paragraph_char_shape,
+    ctrl_header, doc_info, equation, gso_picture, list_header, page_def, paragraph_char_shape,
     paragraph_header, paragraph_line_seg, paragraph_text, record, table,
 };
 
@@ -40,6 +41,7 @@ pub mod tag {
     pub const SHAPE_COMPONENT: u16 = 0x004C;
     pub const TABLE: u16 = 0x004D;
     pub const SHAPE_COMPONENT_PICTURE: u16 = 0x0055;
+    pub const EQEDIT: u16 = 0x0058;
 }
 
 type RecIter = Peekable<IntoIter<Record>>;
@@ -109,6 +111,9 @@ fn parse_paragraph(iter: &mut RecIter, level: u16) -> Result<Paragraph, IrError>
     let child_lvl = level + 1;
     let mut pending_table: Option<usize> = None;
     let mut pending_picture: Option<PendingPicture> = None;
+    // Index of the control whose records are being read, and where its
+    // CTRL_HEADER landed in `raw_records`.
+    let mut current: Option<(usize, usize)> = None;
 
     while let Some(peek) = iter.peek() {
         // Scope exit: another top-level PARA_HEADER or a record shallower
@@ -134,6 +139,8 @@ fn parse_paragraph(iter: &mut RecIter, level: u16) -> Result<Paragraph, IrError>
                     para.line_segments = paragraph_line_seg::parse(&rec)?;
                 }
                 tag::CTRL_HEADER => {
+                    finish_text_box(&mut para, current);
+                    current = Some((para.controls.len(), para.raw_records.len()));
                     let ctrl = ctrl_header::parse(&rec)?;
                     let code = match &ctrl.kind {
                         ControlKind::Unknown { code, .. } => Some(*code),
@@ -182,6 +189,44 @@ fn parse_paragraph(iter: &mut RecIter, level: u16) -> Result<Paragraph, IrError>
                 para.controls[idx].kind = ControlKind::Table(tc);
                 continue;
             }
+        } else if rec.level == child_lvl + 1 && rec.tag == tag::EQEDIT {
+            if let Some((idx, _)) = current {
+                if let ControlKind::Unknown { data, .. } = &para.controls[idx].kind {
+                    let layout = hwp_transpiler_core::ir::body::ObjectLayout::parse(data);
+                    if let Some(mut eq) = equation::parse(&rec.data) {
+                        eq.layout = layout;
+                        para.controls[idx].kind = ControlKind::Equation(eq);
+                    }
+                }
+            }
+        } else if rec.level > child_lvl + 1
+            && rec.tag == tag::LIST_HEADER
+            && current.is_some_and(|(idx, _)| is_shape(&para.controls[idx].kind))
+            && !pending_picture.as_ref().is_some_and(|p| p.in_caption)
+        {
+            // Text inside a shape: a list header below the
+            // SHAPE_COMPONENT (a caption's sits beside it), then the
+            // paragraphs at the list header's own level, as in cells.
+            let list_level = rec.level;
+            para.raw_records.push(rec);
+            let mut body = Vec::new();
+            while iter
+                .peek()
+                .is_some_and(|r| r.tag == tag::PARA_HEADER && r.level == list_level)
+            {
+                body.push(parse_paragraph(iter, list_level)?);
+            }
+            let kind = &mut para.controls[current.unwrap().0].kind;
+            match kind {
+                ControlKind::TextBox(b) => b.bodies.push(body),
+                _ => {
+                    *kind = ControlKind::TextBox(TextBoxControl {
+                        shell: Vec::new(),
+                        bodies: vec![body],
+                    })
+                }
+            }
+            continue;
         } else if rec.level == child_lvl + 1 && rec.tag == tag::LIST_HEADER {
             // Optional caption container inside a gso. Sub-paragraph's
             // PARA_TEXT records that follow (deeper levels) get harvested
@@ -252,8 +297,30 @@ fn parse_paragraph(iter: &mut RecIter, level: u16) -> Result<Paragraph, IrError>
 
         para.raw_records.push(rec);
     }
+    finish_text_box(&mut para, current);
 
     Ok(para)
+}
+
+fn is_shape(kind: &ControlKind) -> bool {
+    match kind {
+        ControlKind::TextBox(_) => true,
+        ControlKind::Unknown { code, .. } => ctrl_header::display_code(code) == "gso ",
+        _ => false,
+    }
+}
+
+/// Once all of a text box's records are in, describe its shape for the
+/// HWPX side. The geometry record follows the text, so this can't
+/// happen any earlier.
+fn finish_text_box(para: &mut Paragraph, current: Option<(usize, usize)>) {
+    let Some((idx, first_record)) = current else { return };
+    if let ControlKind::TextBox(b) = &mut para.controls[idx].kind {
+        b.shell = crate::hwpx::shape::shell_from_hwp5(
+            &para.raw_records[first_record..],
+            b.bodies.len(),
+        );
+    }
 }
 
 /// State carried between the CTRL_HEADER "gso " marker and the
@@ -347,7 +414,7 @@ fn collect_section_records(section: &Section) -> Vec<Record> {
 /// Return a paragraph's record list with typed-field updates pulled
 /// back into the *first occurrence* of each projected tag, plus the
 /// records belonging to every table control interleaved after their
-/// TABLE record.
+/// TABLE record, and to every text box after its LIST_HEADER.
 ///
 /// Typed syncs (first occurrence):
 ///   * PARA_HEADER     ← `para.header`
@@ -432,8 +499,34 @@ fn sync_paragraph_records(para: &Paragraph) -> Vec<Record> {
         ControlKind::Table(t) => Some(t),
         _ => None,
     });
+    let child_level = para.raw_records.first().map_or(1, |r| r.level + 1);
+    let mut controls = para.controls.iter();
+    let mut current: Option<&ControlKind> = None;
+    let mut body = 0usize;
     let mut out: Vec<Record> = Vec::with_capacity(records.len());
-    for rec in records {
+    for mut rec in records {
+        if rec.tag == tag::CTRL_HEADER && rec.level == child_level {
+            current = controls.next().map(|c| &c.kind);
+            body = 0;
+        }
+        match current {
+            Some(ControlKind::Equation(eq))
+                if rec.tag == tag::EQEDIT && rec.level == child_level + 1 =>
+            {
+                equation::sync_script(&mut rec.data, &eq.script);
+            }
+            Some(ControlKind::TextBox(b))
+                if rec.tag == tag::LIST_HEADER && rec.level > child_level + 1 =>
+            {
+                out.push(rec);
+                for p in b.bodies.get(body).into_iter().flatten() {
+                    out.extend(sync_paragraph_records(p));
+                }
+                body += 1;
+                continue;
+            }
+            _ => {}
+        }
         let is_table = rec.tag == tag::TABLE;
         let cell_level = rec.level;
         out.push(rec);

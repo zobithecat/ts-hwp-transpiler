@@ -9,6 +9,7 @@ pub mod char_shape;
 pub mod ctrl_header;
 pub mod doc_info;
 pub mod document_properties;
+pub mod equation;
 pub mod face_name;
 pub mod file_header;
 pub mod gso_picture;

@@ -12,6 +12,7 @@ pub mod header_xml;
 pub mod reader;
 pub mod section_writer;
 pub mod section_xml;
+pub(crate) mod shape;
 pub mod skeleton;
 pub mod writer;
 pub mod zip_reader;

@@ -8,7 +8,8 @@ pub mod doc_info;
 
 pub use body::{
     CharShapeRun, Control, ControlKind, EquationControl, LineSegment, Paragraph, ParagraphHeader,
-    PictureControl, Section, SectionProperties, TableCell, TableControl, ValidZone,
+    PictureControl, Section, SectionProperties, TableCell, TableControl, TextBoxControl,
+    ValidZone,
 };
 pub use doc_info::{
     BinData, Border, BorderFill, CharShape, DocInfo, DocProperties, Fill, FontFace, FontFaces,

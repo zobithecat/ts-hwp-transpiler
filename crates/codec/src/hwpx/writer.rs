@@ -20,9 +20,8 @@
 //!   * Gradation / image fill mutation — the IR's `Fill` doesn't
 //!     reflect these as typed fields, so the rewriter can't safely
 //!     overlay them. Solid-color fills are supported.
-//!   * Pictures / equations in paragraph controls don't emit back
-//!     into the XML; they still exist in the IR and would need their
-//!     own serialisers to reach the output.
+//!   * Shapes without text don't emit back into the XML; they would
+//!     need their own IR type and serialiser to reach the output.
 //!
 //! `Contents/content.hpf` and the header's `secCnt` are reconciled with
 //! the sections actually written: a viewer opens only what the manifest
@@ -204,6 +203,11 @@ fn collect_picture_bin_ids(
                     for sub in &cell.paragraphs {
                         collect_picture_bin_ids(sub, order, seen);
                     }
+                }
+            }
+            ControlKind::TextBox(b) => {
+                for sub in b.bodies.iter().flatten() {
+                    collect_picture_bin_ids(sub, order, seen);
                 }
             }
             _ => {}

@@ -62,6 +62,34 @@ pub fn raw_to_text_offsets(rec: &Record) -> Vec<u32> {
     decode_units(&units).1
 }
 
+/// Text offset of each *extended* control character, i.e. those that
+/// own a CTRL_HEADER record, in order: entry `i` belongs to the
+/// paragraph's `i`-th control. Inline controls (field ends, tabs, …)
+/// leave a mark in the text too but have no record.
+pub fn control_offsets(rec: &Record) -> Vec<u32> {
+    let units: Vec<u16> = rec
+        .data
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let map = decode_units(&units).1;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < units.len() {
+        i += match units[i] {
+            0x01..=0x03 | 0x0B | 0x0C | 0x0E..=0x12 | 0x15..=0x17 => {
+                if i + EXTENDED_UNITS <= units.len() {
+                    out.push(map[i]);
+                }
+                EXTENDED_UNITS
+            }
+            0x04..=0x09 | 0x13 | 0x14 => EXTENDED_UNITS,
+            _ => 1,
+        };
+    }
+    out
+}
+
 /// Shared walker: decoded text units, and the raw→text offset table.
 ///
 /// Control sizes follow HWP 5.0 spec table 6: `char` controls
