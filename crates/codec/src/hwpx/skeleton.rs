@@ -17,7 +17,7 @@
 //! container-end splice path can insert any IR-side shapes that
 //! weren't yet present in the bundled skeleton.
 
-use hwp_transpiler_core::ir::{FontFace, FontFaces, IrDocument};
+use hwp_transpiler_core::ir::{BorderFill, FontFace, FontFaces, IrDocument};
 
 /// Standard OCF container manifest pointing at the HWPX content
 /// package.
@@ -89,12 +89,126 @@ pub fn bundle_default_skeleton(doc: &mut IrDocument) {
     // from the IR's actual fonts. Only runs when (a) the header is
     // exactly the bundled stub (so we don't perturb real HWPX
     // headers) and (b) the IR carries any font face entries.
+    //
+    // Same for border fills: section bodies reference them by the
+    // source document's own 1-based ids, so the stub's two generic
+    // entries must give way to the IR's table (slot 0 is the id-0
+    // pad both readers insert, and is not written — Hancom's own
+    // files start at id 1).
     if let Some(header) = doc.unknown_streams.get_mut("Contents/header.xml") {
-        if header.as_slice() == HEADER_XML && fontfaces_has_content(&doc.doc_info.font_faces) {
-            let new = substitute_fontfaces_in_header(header, &doc.doc_info.font_faces);
+        if header.as_slice() == HEADER_XML {
+            let mut new = header.clone();
+            if fontfaces_has_content(&doc.doc_info.font_faces) {
+                new = substitute_fontfaces_in_header(&new, &doc.doc_info.font_faces);
+            }
+            if doc.doc_info.border_fills.len() > 1 {
+                new = substitute_border_fills_in_header(&new, &doc.doc_info.border_fills);
+            }
+            if let Some(tabs) = tab_properties_xml(&doc.doc_info) {
+                new = insert_before(&new, b"<hh:paraProperties", tabs.as_bytes());
+            }
             *header = new;
         }
     }
+}
+
+/// `<hh:tabProperties>` built from the source's HWP5 `TAB_DEF`
+/// records (tag 0x16: attr u32, count u32, then `pos u32, type u8,
+/// leader u8, pad u16` per stop). Padded with empty entries so every
+/// `ParaShape::tab_def_id` resolves — a dangling `tabPrIDRef` breaks
+/// layout in Hangul 2014. `None` when the document has neither.
+fn tab_properties_xml(info: &hwp_transpiler_core::ir::doc_info::DocInfo) -> Option<String> {
+    const TAB_DEF: u16 = 0x0016;
+    let defs: Vec<&[u8]> = info
+        .raw_records
+        .iter()
+        .filter(|r| r.tag == TAB_DEF && r.data.len() >= 8)
+        .map(|r| r.data.as_slice())
+        .collect();
+    let needed = info
+        .para_shapes
+        .iter()
+        .map(|p| p.tab_def_id as usize + 1)
+        .max()
+        .unwrap_or(0);
+    if defs.is_empty() && needed <= 1 {
+        return None;
+    }
+    let count = defs.len().max(needed);
+    let mut out = format!(r#"<hh:tabProperties itemCnt="{count}">"#);
+    for id in 0..count {
+        let data = defs.get(id).copied().unwrap_or(&[0u8; 8]);
+        let attr = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        let n = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let stops: Vec<&[u8]> = data[8..].chunks_exact(8).take(n).collect();
+        out.push_str(&format!(
+            r#"<hh:tabPr id="{id}" autoTabLeft="{}" autoTabRight="{}""#,
+            attr & 1,
+            (attr >> 1) & 1
+        ));
+        if stops.is_empty() {
+            out.push_str("/>");
+            continue;
+        }
+        out.push('>');
+        for stop in stops {
+            let pos = u32::from_le_bytes(stop[0..4].try_into().unwrap());
+            let kind = match stop[4] {
+                1 => "RIGHT",
+                2 => "CENTER",
+                3 => "DECIMAL",
+                _ => "LEFT",
+            };
+            let leader = match stop[5] {
+                0 => "NONE",
+                1 => "SOLID",
+                2 => "DOT",
+                3 => "DASH",
+                4 => "DASH_DOT",
+                5 => "DASH_DOT_DOT",
+                6 => "LONG_DASH",
+                7 => "CIRCLE",
+                _ => "SOLID",
+            };
+            // Same doubling convention as paragraph margins: the
+            // 2016 case holds real HWPUNIT, the default the raw value.
+            out.push_str(&format!(
+                r#"<hp:switch><hp:case hp:required-namespace="http://www.hancom.co.kr/hwpml/2016/HwpUnitChar"><hh:tabItem pos="{half}" type="{kind}" leader="{leader}" unit="HWPUNIT"/></hp:case><hp:default><hh:tabItem pos="{pos}" type="{kind}" leader="{leader}" unit="CHAR"/></hp:default></hp:switch>"#,
+                half = pos / 2
+            ));
+        }
+        out.push_str("</hh:tabPr>");
+    }
+    out.push_str("</hh:tabProperties>");
+    Some(out)
+}
+
+/// `header` with `insert` placed right before the first `marker`;
+/// unchanged when the marker is absent.
+fn insert_before(header: &[u8], marker: &[u8], insert: &[u8]) -> Vec<u8> {
+    match header.windows(marker.len()).position(|w| w == marker) {
+        Some(at) => [&header[..at], insert, &header[at..]].concat(),
+        None => header.to_vec(),
+    }
+}
+
+/// Replace the stub's `<hh:borderFills>` block with the IR's fills,
+/// each under its own id (`border_fills[id]`, skipping the slot-0 pad).
+fn substitute_border_fills_in_header(header: &[u8], fills: &[BorderFill]) -> Vec<u8> {
+    let (open, close) = (&b"<hh:borderFills>"[..], &b"</hh:borderFills>"[..]);
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    let Some(start) = find(header, open) else {
+        return header.to_vec();
+    };
+    let Some(len) = find(&header[start..], close) else {
+        return header.to_vec();
+    };
+    let mut out = header[..start + open.len()].to_vec();
+    for (id, fill) in fills.iter().enumerate().skip(1) {
+        super::header_rewriter::emit_new_border_fill(id as u32, fill, &mut out);
+    }
+    out.extend_from_slice(&header[start + len..]);
+    out
 }
 
 fn fontfaces_has_content(f: &FontFaces) -> bool {
@@ -160,9 +274,45 @@ fn render_fontface_lang(lang: &str, faces: &[FontFace]) -> String {
     let mut s = format!(r#"<hh:fontface lang="{lang}" fontCnt="{}">"#, faces.len());
     for (i, ff) in faces.iter().enumerate() {
         let face = xml_escape(&ff.name);
+        // HWP5 FaceName property bits 0-1: 1 = TrueType, 2 = Hancom's
+        // own HFT. Declaring an HFT face (HCI Poppy, 한양신명조 …) as
+        // TTF sends Hancom looking for a system font that doesn't
+        // exist, and every run in it falls back to the default face —
+        // different glyph widths, different line breaks.
+        let kind = |bits: u8| match bits & 3 {
+            2 => "HFT",
+            0 => "REP",
+            _ => "TTF",
+        };
         s.push_str(&format!(
-            r#"<hh:font id="{i}" face="{face}" type="TTF" isEmbedded="0"/>"#,
+            r#"<hh:font id="{i}" face="{face}" type="{ty}" isEmbedded="0">"#,
+            ty = kind(ff.properties),
         ));
+        if let Some(sub) = &ff.substitute {
+            s.push_str(&format!(
+                r#"<hh:substFont face="{}" type="{}" isEmbedded="0" binaryItemIDRef=""/>"#,
+                xml_escape(&sub.name),
+                kind(sub.kind),
+            ));
+        }
+        if let Some(t) = &ff.type_info {
+            let family = match t.family {
+                1 => "FCAT_MYUNGJO",
+                2 => "FCAT_GOTHIC",
+                3 => "FCAT_SSERIF",
+                4 => "FCAT_BRUSHSCRIPT",
+                5 => "FCAT_DECORATIVE",
+                6 => "FCAT_NONRECTMJ",
+                7 => "FCAT_NONRECTGT",
+                _ => "FCAT_UNKNOWN",
+            };
+            s.push_str(&format!(
+                r#"<hh:typeInfo familyType="{family}" weight="{}" proportion="{}" contrast="{}" strokeVariation="{}" armStyle="{}" letterform="{}" midline="{}" xHeight="{}"/>"#,
+                t.weight, t.proportion, t.contrast, t.stroke_variation,
+                t.arm_style, t.letterform, t.midline, t.x_height,
+            ));
+        }
+        s.push_str("</hh:font>");
     }
     s.push_str("</hh:fontface>");
     s

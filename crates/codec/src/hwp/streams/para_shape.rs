@@ -188,7 +188,7 @@ mod tests {
 
     fn sample() -> ParaShape {
         ParaShape {
-            attribute: 0x0700_0001, // align=1 (Left) + heading_level=7
+            attribute: 0x0700_0001, // arbitrary bits; round-trip only
             left_margin: 100,
             right_margin: 200,
             indent: -50,
@@ -235,15 +235,22 @@ mod tests {
     #[test]
     fn attribute_accessors() {
         let mut ps = ParaShape::default();
-        ps.attribute = 0x0000_0002;
-        assert_eq!(ps.align(), 2);
-        ps.attribute = 1 << 6;
+        // Real HWP5 values: 0x0C = centred, 0x180 = justified with
+        // by-character Hangul breaks on the grid.
+        ps.attribute = 0x0000_000C;
+        assert_eq!(ps.align(), 3);
+        ps.attribute = 0x180;
+        assert_eq!(ps.align(), 0);
+        assert!(ps.break_hangul_by_char());
         assert!(ps.snap_to_grid());
-        ps.attribute = 1 << 16;
+        ps.attribute = 1 << 17;
         assert!(ps.keep_with_next());
-        ps.attribute = 1 << 18;
+        ps.attribute = 1 << 19;
         assert!(ps.page_break_before());
-        ps.attribute = 3 << 24;
+        ps.attribute = 3 << 25;
+        assert_eq!(ps.heading_level(), 3);
+        ps.set_align(2);
+        assert_eq!(ps.align(), 2);
         assert_eq!(ps.heading_level(), 3);
     }
 

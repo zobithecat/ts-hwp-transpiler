@@ -243,8 +243,7 @@ fn mutating_para_shape_align_flows_through_writer() {
     };
     let original_align = doc.doc_info.para_shapes[idx].align();
     // Force align bits → 2 (RIGHT).
-    let attr = &mut doc.doc_info.para_shapes[idx].attribute;
-    *attr = (*attr & !0x07) | 0x02;
+    doc.doc_info.para_shapes[idx].set_align(2);
     assert_ne!(original_align, 2, "test pre-condition");
 
     let bytes = HwpxWriter::default().write(&doc).expect("write");
@@ -398,7 +397,7 @@ fn pushing_new_para_shape_flows_through_writer() {
     };
     let original_count = doc.doc_info.para_shapes.len();
     let mut new_shape = hwp_transpiler_core::ir::ParaShape::default();
-    new_shape.attribute = 3; // CENTER
+    new_shape.set_align(3); // CENTER
     doc.doc_info.para_shapes.push(new_shape);
 
     let bytes = HwpxWriter::default().write(&doc).expect("write");

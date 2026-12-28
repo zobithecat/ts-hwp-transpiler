@@ -183,6 +183,50 @@ pub struct TableControl {
     /// overridden by a different BorderFill.
     pub valid_zones: Vec<ValidZone>,
     pub cells: Vec<TableCell>,
+    /// Placement of the table object itself (HWP5 control header):
+    /// inline vs. floating, anchor offsets, outer margins. `None` for
+    /// tables that didn't come from a document carrying it.
+    #[serde(default)]
+    pub layout: Option<ObjectLayout>,
+}
+
+/// HWP5 "개체 공통 속성" — the common header every placed object
+/// (table, picture, shape) starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ObjectLayout {
+    /// Bit 0 treat-as-char, 2 affect line spacing, 3-4 vertical
+    /// anchor, 5-7 vertical align, 8-9 horizontal anchor, 10-12
+    /// horizontal align, 13 flow with text, 14 allow overlap,
+    /// 21-23 text wrap, 24-25 text flow.
+    pub attribute: u32,
+    pub vert_offset: i32,
+    pub horz_offset: i32,
+    pub width: u32,
+    pub height: u32,
+    pub z_order: i32,
+    /// `[left, right, top, bottom]` outer margin in HWPUNIT.
+    pub out_margin: [u16; 4],
+}
+
+impl ObjectLayout {
+    /// Parse from a control header body (the bytes after the 4-byte
+    /// control id). `None` when too short.
+    pub fn parse(body: &[u8]) -> Option<Self> {
+        if body.len() < 32 {
+            return None;
+        }
+        let u = |i: usize| u32::from_le_bytes(body[i..i + 4].try_into().unwrap());
+        let h = |i: usize| u16::from_le_bytes(body[i..i + 2].try_into().unwrap());
+        Some(Self {
+            attribute: u(0),
+            vert_offset: u(4) as i32,
+            horz_offset: u(8) as i32,
+            width: u(12),
+            height: u(16),
+            z_order: u(20) as i32,
+            out_margin: [h(24), h(26), h(28), h(30)],
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

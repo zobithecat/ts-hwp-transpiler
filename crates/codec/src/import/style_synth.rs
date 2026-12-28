@@ -5,7 +5,7 @@
 //! style table for headings to round-trip back into a HWPX:
 //!
 //!   * `paraShapes[0..=6]` with `heading_level` bits encoded in
-//!     `attribute >> 24`.
+//!     `attribute >> 25`.
 //!   * `charShapes[0..=6]` — body 10 pt, H1 20 pt-bold, H2 17 pt-bold,
 //!     down to H6 11 pt-bold — so HWPX viewers visually distinguish
 //!     headings from body text.
@@ -27,12 +27,12 @@ pub fn populate_heading_doc_info(doc: &mut IrDocument) {
 }
 
 /// `[default body, H1 … H6]` — index 0 is body, 1..=6 carry
-/// `heading_level` in bits 24..=26 of `ParaShape::attribute`.
+/// `heading_level` in bits 25..=27 of `ParaShape::attribute`.
 pub fn synthesise_heading_para_shapes() -> Vec<ParaShape> {
     let mut shapes = vec![ParaShape::default()];
     for level in 1u8..=6 {
         let mut p = ParaShape::default();
-        p.attribute = (level as u32) << 24;
+        p.attribute = (level as u32) << 25;
         shapes.push(p);
     }
     shapes

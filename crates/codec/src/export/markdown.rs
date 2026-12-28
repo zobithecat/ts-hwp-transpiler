@@ -87,6 +87,11 @@ pub struct MdOptions {
     /// byte-equal, but layout is reconstructed from the carried
     /// doc_info / lineseg / cell-width metadata.
     pub skip_section_bytes: bool,
+    /// Insert `<!-- 쪽 N/M -->` before the paragraph that opens each
+    /// page (both paths), recovered from the saved layout cache — see
+    /// [`super::pages`]. Off by default so existing snapshots stay
+    /// stable; the CLI and wasm entry points turn it on.
+    pub page_markers: bool,
 }
 
 /// Where embedded picture bytes go in MD output.
@@ -220,9 +225,12 @@ pub fn to_markdown_with(doc: &IrDocument, opts: &MdOptions) -> String {
     out.push_str(FORMAT_HEADER_HUMAN);
     out.push('\n');
     let mut picture_counter: u32 = 0;
-    for section in &doc.sections {
-        for para in &section.paragraphs {
+    let mut pages = super::pages::PageMarkers::new(doc, opts.page_markers);
+    for (si, section) in doc.sections.iter().enumerate() {
+        for (pi, para) in section.paragraphs.iter().enumerate() {
+            let start = out.len();
             emit_paragraph(doc, para, &mut out, 0, opts, &mut picture_counter);
+            pages.mark_paragraph(si, pi, &mut out, start);
         }
     }
     while out.ends_with(|c: char| c.is_whitespace()) {
@@ -1156,7 +1164,7 @@ fn styled_paragraph_text(
 /// `①` glyph appears at both `U+F2B1` and `U+F02B1`. Returns `None` for
 /// anything outside the recognised range; callers fall back to the
 /// original char.
-fn translate_pua_bullet(c: char) -> Option<char> {
+pub(super) fn translate_pua_bullet(c: char) -> Option<char> {
     let n = c as u32;
     if (0xF02B1..=0xF02C4).contains(&n) {
         return char::from_u32(0x2460 + (n - 0xF02B1));
@@ -2349,9 +2357,9 @@ mod tests {
 
     #[test]
     fn strike_run_uses_gfm_tilde() {
-        // Bit 21 = strike.
+        // Bits 18-20 = strike kind.
         let runs = vec![CharShapeRun { start: 0, char_shape_id: 0 }];
-        let shapes = vec![char_shape_with_attr(1u32 << 21)];
+        let shapes = vec![char_shape_with_attr(1u32 << 18)];
         let doc = styled_doc("struck", runs, shapes);
         let opts = MdOptions {
             emit_styles: true,

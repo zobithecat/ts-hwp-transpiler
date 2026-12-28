@@ -232,13 +232,20 @@ fn populate_document_properties(info: &mut DocInfo) -> Result<(), IrError> {
     Ok(())
 }
 
+/// HWP5 border-fill ids are 1-based (id 0 = "none"), so slot 0 is a
+/// default placeholder and `border_fills[id]` is a direct lookup — the
+/// same layout the HWPX reader produces. Without the pad every
+/// `borderFillIDRef` written to HWPX resolved to the next record.
 fn populate_border_fills(info: &mut DocInfo) -> Result<(), IrError> {
-    info.border_fills = info
+    let mut fills = vec![hwp_transpiler_core::ir::BorderFill::default()];
+    for rec in info
         .raw_records
         .iter()
         .filter(|r| r.tag == streams::doc_info::tag::BORDER_FILL)
-        .map(streams::border_fill::parse)
-        .collect::<Result<_, _>>()?;
+    {
+        fills.push(streams::border_fill::parse(rec)?);
+    }
+    info.border_fills = fills;
     Ok(())
 }
 

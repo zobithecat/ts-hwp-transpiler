@@ -221,17 +221,25 @@ pub struct CharShape {
 impl CharShape {
     pub fn italic(&self) -> bool { self.attr & 0x0000_0001 != 0 }
     pub fn bold(&self) -> bool { self.attr & 0x0000_0002 != 0 }
-    pub fn underline_kind(&self) -> u8 { ((self.attr >> 2) & 0x07) as u8 }
-    pub fn underline_shape(&self) -> u8 { ((self.attr >> 5) & 0x07) as u8 }
+    // Bit layout per HWP 5.0 spec table 35 / hwplib
+    // `CharShapeProperty`; checked against real documents (subscript
+    // "CO₂" runs carry 0x10000, underlined italics 0x5).
+
+    /// Bits 2-3: 0 = none, 1 = below, 2 = through the middle, 3 = above.
+    pub fn underline_kind(&self) -> u8 { ((self.attr >> 2) & 0x03) as u8 }
+    pub fn underline_shape(&self) -> u8 { ((self.attr >> 4) & 0x0F) as u8 }
     pub fn outline_kind(&self) -> u8 { ((self.attr >> 8) & 0x07) as u8 }
-    pub fn shadow_kind(&self) -> u8 { ((self.attr >> 11) & 0x0F) as u8 }
-    pub fn emboss(&self) -> bool { self.attr & (1 << 15) != 0 }
-    pub fn engrave(&self) -> bool { self.attr & (1 << 16) != 0 }
-    /// 0 = none, 1 = superscript, 2 = subscript (2-bit field, bits 17..=18).
-    pub fn script(&self) -> u8 { ((self.attr >> 17) & 0x03) as u8 }
-    pub fn is_superscript(&self) -> bool { self.script() == 1 }
-    pub fn is_subscript(&self) -> bool { self.script() == 2 }
-    pub fn strike(&self) -> bool { self.attr & (1 << 21) != 0 }
+    pub fn shadow_kind(&self) -> u8 { ((self.attr >> 11) & 0x03) as u8 }
+    pub fn emboss(&self) -> bool { self.attr & (1 << 13) != 0 }
+    pub fn engrave(&self) -> bool { self.attr & (1 << 14) != 0 }
+    /// 0 = none, 1 = superscript (bit 15), 2 = subscript (bit 16).
+    pub fn script(&self) -> u8 {
+        if self.is_superscript() { 1 } else if self.is_subscript() { 2 } else { 0 }
+    }
+    pub fn is_superscript(&self) -> bool { self.attr & (1 << 15) != 0 }
+    pub fn is_subscript(&self) -> bool { self.attr & (1 << 16) != 0 }
+    /// Bits 18-20: strike-through kind, 0 = none.
+    pub fn strike(&self) -> bool { (self.attr >> 18) & 0x07 != 0 }
 }
 
 /// HWP5 ParaShape record. Carries alignment, margins, line spacing, border
@@ -272,14 +280,34 @@ pub struct ParaShape {
 }
 
 impl ParaShape {
+    // `attribute` is HWP5's 속성 1 (spec table 44 / hwplib
+    // `ParaShapeProperty1`): bits 0-1 line-spacing kind, 2-4 align,
+    // 5-6 latin word break, 7 hangul word break, 8 snap to grid,
+    // 9-15 minimum word space, 16 widow/orphan, 17 keep with next,
+    // 18 keep lines, 19 page break before, 20-21 vertical align,
+    // 22 font line height, 23-24 heading type, 25-27 heading level.
+
     /// 0 = Justify, 1 = Left, 2 = Right, 3 = Center, 4 = Distribute,
     /// 5 = DistributeSpace.
-    pub fn align(&self) -> u8 { (self.attribute & 0x07) as u8 }
-    pub fn snap_to_grid(&self) -> bool { self.attribute & (1 << 6) != 0 }
-    pub fn keep_with_next(&self) -> bool { self.attribute & (1 << 16) != 0 }
-    pub fn keep_lines(&self) -> bool { self.attribute & (1 << 17) != 0 }
-    pub fn page_break_before(&self) -> bool { self.attribute & (1 << 18) != 0 }
-    pub fn heading_level(&self) -> u8 { ((self.attribute >> 24) & 0x07) as u8 }
+    pub fn align(&self) -> u8 { ((self.attribute >> 2) & 0x07) as u8 }
+    pub fn set_align(&mut self, bits: u8) {
+        self.attribute = (self.attribute & !(0x07 << 2)) | (u32::from(bits & 0x07) << 2);
+    }
+    /// 0 = keep word, 1 = hyphenate, 2 = break anywhere.
+    pub fn break_latin_word(&self) -> u8 { ((self.attribute >> 5) & 0x03) as u8 }
+    /// `true` = Hangul lines break at any character (글자 단위).
+    pub fn break_hangul_by_char(&self) -> bool { self.attribute & (1 << 7) != 0 }
+    pub fn snap_to_grid(&self) -> bool { self.attribute & (1 << 8) != 0 }
+    /// Minimum word space, percent (0–75).
+    pub fn condense(&self) -> u8 { ((self.attribute >> 9) & 0x7F) as u8 }
+    pub fn widow_orphan(&self) -> bool { self.attribute & (1 << 16) != 0 }
+    pub fn keep_with_next(&self) -> bool { self.attribute & (1 << 17) != 0 }
+    pub fn keep_lines(&self) -> bool { self.attribute & (1 << 18) != 0 }
+    pub fn page_break_before(&self) -> bool { self.attribute & (1 << 19) != 0 }
+    /// 0 = baseline, 1 = top, 2 = center, 3 = bottom.
+    pub fn vertical_align(&self) -> u8 { ((self.attribute >> 20) & 0x03) as u8 }
+    pub fn font_line_height(&self) -> bool { self.attribute & (1 << 22) != 0 }
+    pub fn heading_level(&self) -> u8 { ((self.attribute >> 25) & 0x07) as u8 }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

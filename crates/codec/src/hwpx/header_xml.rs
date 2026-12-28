@@ -328,7 +328,14 @@ fn parse_one_char_pr<R: BufRead>(
                 "bold" => shape.attr |= 0x0000_0002,
                 "italic" => shape.attr |= 0x0000_0001,
                 "underline" => {
-                    if !shape_attr_is_none(&e) {
+                    // Underline is switched by `type` (Hancom writes
+                    // `type="NONE" shape="SOLID"` for plain text);
+                    // files without `type` fall back to `shape`.
+                    let off = match string_attr(&e, "type") {
+                        Some(t) => t.eq_ignore_ascii_case("NONE"),
+                        None => shape_attr_is_none(&e),
+                    };
+                    if !off {
                         // bits 2..=4 encode underline kind; "1" is a
                         // simple underline, enough for
                         // `underline_kind() != 0` to return true.
@@ -342,7 +349,7 @@ fn parse_one_char_pr<R: BufRead>(
                 }
                 "strikeout" => {
                     if !shape_attr_is_none(&e) {
-                        shape.attr |= 1 << 21;
+                        shape.attr |= 1 << 18;
                         if let Some(c) =
                             string_attr(&e, "color").and_then(|s| parse_hex_color(&s))
                         {
@@ -360,7 +367,7 @@ fn parse_one_char_pr<R: BufRead>(
             Event::Start(e) => match local_name(&e) {
                 "strikeout" => {
                     if !shape_attr_is_none(&e) {
-                        shape.attr |= 1 << 21;
+                        shape.attr |= 1 << 18;
                         if let Some(c) =
                             string_attr(&e, "color").and_then(|s| parse_hex_color(&s))
                         {
@@ -487,7 +494,7 @@ fn parse_one_para_pr<R: BufRead>(reader: &mut Reader<R>) -> Result<ParaShape, Ir
             Event::Empty(e) if local_name(&e) == "align" => {
                 // Self-closing — already consumed, just decode attrs.
                 if let Some(h) = string_attr(&e, "horizontal") {
-                    shape.attribute = (shape.attribute & !0x07) | align_bits_from_hwpx(&h);
+                    shape.set_align(align_bits_from_hwpx(&h) as u8);
                 }
             }
             Event::Start(e) if local_name(&e) == "align" => {
@@ -496,7 +503,7 @@ fn parse_one_para_pr<R: BufRead>(reader: &mut Reader<R>) -> Result<ParaShape, Ir
                 // matching End so the surrounding paraPr loop doesn't
                 // interpret them as siblings.
                 if let Some(h) = string_attr(&e, "horizontal") {
-                    shape.attribute = (shape.attribute & !0x07) | align_bits_from_hwpx(&h);
+                    shape.set_align(align_bits_from_hwpx(&h) as u8);
                 }
                 skip_until_close(reader, e.name().as_ref())?;
             }
@@ -757,7 +764,7 @@ mod tests {
         assert_eq!(s.color, 0x0033_2211);
         assert!(s.bold(), "bold child should set bit 1");
         assert!(s.italic(), "italic child should set bit 0");
-        assert!(s.strike(), "strikeout child should set bit 21");
+        assert!(s.strike(), "strikeout child should set the strike bits");
         assert_eq!(s.strike_color, Some(0x0000_00FF));
     }
 

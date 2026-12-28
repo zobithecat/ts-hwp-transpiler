@@ -251,6 +251,7 @@ fn build_md_opts(
         asset_mode: mode,
         asset_dpi: if asset_dpi == 0 { None } else { Some(asset_dpi) },
         skip_section_bytes,
+        page_markers: true,
     }
 }
 

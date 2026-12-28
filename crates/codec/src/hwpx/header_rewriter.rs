@@ -760,10 +760,16 @@ fn rewrite_strikeout(
         None => return Ok(()),
     };
     let mut overrides = HashMap::new();
-    overrides.insert(
-        "shape".to_string(),
-        if shape.strike() { "SOLID".to_string() } else { "NONE".to_string() },
-    );
+    // Only touch `shape` when the on/off state actually changed: the
+    // source's own value ("3D", "DASH", …) is part of the look, and
+    // flattening it to SOLID draws a line Hancom didn't.
+    let was_on = attr_text(e, "shape").is_some_and(|v| !v.eq_ignore_ascii_case("NONE"));
+    if shape.strike() != was_on {
+        overrides.insert(
+            "shape".to_string(),
+            if shape.strike() { "SOLID".to_string() } else { "NONE".to_string() },
+        );
+    }
     if let Some(c) = shape.strike_color {
         overrides.insert("color".to_string(), color_to_hex(c));
     }
@@ -772,6 +778,14 @@ fn rewrite_strikeout(
         event_start, event_end,
         e, is_empty, &overrides,
     )
+}
+
+/// Unescaped value of attribute `name` on `e`, if present.
+fn attr_text(e: &BytesStart<'_>, name: &str) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == name.as_bytes())
+        .map(|a| String::from_utf8_lossy(&a.value).into_owned())
 }
 
 fn rewrite_underline(
@@ -790,10 +804,30 @@ fn rewrite_underline(
         None => return Ok(()),
     };
     let mut overrides = HashMap::new();
-    overrides.insert(
-        "shape".to_string(),
-        if shape.underline_kind() == 0 { "NONE".to_string() } else { "SOLID".to_string() },
-    );
+    // Underline is switched by `type` when the element has one
+    // (Hancom writes `type="NONE" shape="SOLID"` for plain text) and
+    // by `shape` otherwise. Leave both alone unless the state changed.
+    let on = shape.underline_kind() != 0;
+    match attr_text(e, "type") {
+        Some(t) => {
+            if on == t.eq_ignore_ascii_case("NONE") {
+                overrides.insert(
+                    "type".to_string(),
+                    if on { "BOTTOM".to_string() } else { "NONE".to_string() },
+                );
+            }
+        }
+        None => {
+            let was_on =
+                attr_text(e, "shape").is_some_and(|v| !v.eq_ignore_ascii_case("NONE"));
+            if on != was_on {
+                overrides.insert(
+                    "shape".to_string(),
+                    if on { "SOLID".to_string() } else { "NONE".to_string() },
+                );
+            }
+        }
+    }
     overrides.insert("color".to_string(), color_to_hex(shape.underline_color));
     replace_with_overlay(
         original, out, cursor,
@@ -978,52 +1012,85 @@ fn emit_new_style(id: u32, style: &Style, out: &mut Vec<u8>) {
 fn emit_new_para_pr(id: u32, shape: &ParaShape, out: &mut Vec<u8>) {
     out.extend_from_slice(b"<hh:paraPr id=\"");
     out.extend_from_slice(id.to_string().as_bytes());
-    out.extend_from_slice(
-        concat!(
-            r#"" tabPrIDRef="0" condense="0" fontLineHeight="0" snapToGrid="1" "#,
-            r#"suppressLineNumbers="0" checked="0">"#,
-            r#"<hh:align horizontal=""#,
-        ).as_bytes(),
-    );
-    out.extend_from_slice(align_to_hwpx(shape.align()).as_bytes());
-    out.extend_from_slice(
-        concat!(
-            r#"" vertical="BASELINE"/>"#,
-            r#"<hh:heading type="NONE" idRef="0" level="0"/>"#,
-            r#"<hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="KEEP_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>"#,
-        ).as_bytes(),
-    );
-    // `<hh:margin>` — pulled from the IR's `ParaShape`. HWP5
-    // ParaShape uses HWPUNIT throughout; `intent` is the first-line
-    // indent, `prev`/`next` are space-before / space-after.
+    // Everything below is decoded from HWP5's 속성 1 bitfield. The
+    // break settings matter as much as the margins: Korean body text
+    // is normally set to break at any character, and writing
+    // KEEP_WORD instead re-wraps every justified line.
     out.extend_from_slice(
         format!(
-            r#"<hh:margin intent="{intent}" left="{left}" right="{right}" prev="{prev}" next="{next}"/>"#,
-            intent = shape.indent,
-            left = shape.left_margin,
-            right = shape.right_margin,
-            prev = shape.top_space,
-            next = shape.bottom_space,
+            concat!(
+                r#"" tabPrIDRef="{tab}" condense="{condense}" fontLineHeight="{flh}" snapToGrid="{snap}" "#,
+                r#"suppressLineNumbers="0" checked="0">"#,
+                r#"<hh:align horizontal="{align}" vertical="{valign}"/>"#,
+                r#"<hh:heading type="NONE" idRef="0" level="0"/>"#,
+                r#"<hh:breakSetting breakLatinWord="{latin}" breakNonLatinWord="{hangul}" widowOrphan="{widow}" keepWithNext="{kwn}" keepLines="{kl}" pageBreakBefore="{pbb}" lineWrap="BREAK"/>"#,
+            ),
+            tab = shape.tab_def_id,
+            condense = shape.condense(),
+            flh = shape.font_line_height() as u8,
+            snap = shape.snap_to_grid() as u8,
+            align = align_to_hwpx(shape.align()),
+            valign = match shape.vertical_align() {
+                1 => "TOP",
+                2 => "CENTER",
+                3 => "BOTTOM",
+                _ => "BASELINE",
+            },
+            latin = match shape.break_latin_word() {
+                1 => "HYPHENATION",
+                2 => "BREAK_WORD",
+                _ => "KEEP_WORD",
+            },
+            // Checked against Hangul's own HWP→HWPX conversion: the
+            // bit set comes out as KEEP_WORD, clear as BREAK_WORD.
+            hangul = if shape.break_hangul_by_char() { "KEEP_WORD" } else { "BREAK_WORD" },
+            widow = shape.widow_orphan() as u8,
+            kwn = shape.keep_with_next() as u8,
+            kl = shape.keep_lines() as u8,
+            pbb = shape.page_break_before() as u8,
         )
         .as_bytes(),
     );
-    // `<hh:lineSpacing>` — kind comes from `line_spacing_kind`
-    // (HWP5 attribute1 bits 0–1: 0=PERCENT, 1=FIXED, 2=SPACING_ONLY)
-    // and value from `line_spacing` (5.0.2.5+) or `line_space_legacy`
-    // (older). Both fields are HWPUNIT for FIXED/SPACING_ONLY and a
-    // bare percent integer (160 = 1.6 line) for PERCENT.
+    // `<hh:margin>` + `<hh:lineSpacing>` — pulled from the IR's
+    // `ParaShape`; `intent` is the first-line indent, `prev`/`next`
+    // are space-before / -after. Two things Hancom is strict about:
+    //
+    //   * the values are child elements (`<hc:intent value=…>`); the
+    //     attribute form is ignored, so every hanging indent and
+    //     paragraph margin silently reads as 0;
+    //   * HWP5 stores these lengths doubled. Hancom's own files carry
+    //     both: true HWPUNIT in the `HwpUnitChar` case, the doubled
+    //     HWP5 number in `<hp:default>`. Same for non-percent line
+    //     spacing. Emit the identical pair.
+    //
+    // Line-spacing kind comes from `line_spacing_kind` (HWP5
+    // attribute1 bits 0–1: 0=PERCENT, 1=FIXED, 2=SPACING_ONLY) and
+    // the value from `line_spacing` (5.0.2.5+) or `line_space_legacy`.
     let legacy_value = shape.line_space_legacy.max(0) as u32;
     let raw_value = shape.line_spacing.unwrap_or(legacy_value);
-    let (spacing_type, spacing_value) = match shape.line_spacing_kind.unwrap_or(0) {
-        1 => ("FIXED", raw_value),
-        2 => ("BETWEEN_LINE", raw_value),
-        _ => ("PERCENT", if raw_value > 0 { raw_value } else { 160 }),
+    let (spacing_type, spacing_value, spacing_is_length) =
+        match shape.line_spacing_kind.unwrap_or(0) {
+            1 => ("FIXED", raw_value, true),
+            2 => ("BETWEEN_LINE", raw_value, true),
+            _ => ("PERCENT", if raw_value > 0 { raw_value } else { 160 }, false),
+        };
+    let branch = |div: i32| {
+        format!(
+            r#"<hh:margin><hc:intent value="{intent}" unit="HWPUNIT"/><hc:left value="{left}" unit="HWPUNIT"/><hc:right value="{right}" unit="HWPUNIT"/><hc:prev value="{prev}" unit="HWPUNIT"/><hc:next value="{next}" unit="HWPUNIT"/></hh:margin><hh:lineSpacing type="{ty}" value="{val}" unit="HWPUNIT"/>"#,
+            intent = shape.indent / div,
+            left = shape.left_margin / div,
+            right = shape.right_margin / div,
+            prev = shape.top_space / div,
+            next = shape.bottom_space / div,
+            ty = spacing_type,
+            val = if spacing_is_length { spacing_value / div as u32 } else { spacing_value },
+        )
     };
     out.extend_from_slice(
         format!(
-            r#"<hh:lineSpacing type="{ty}" value="{val}" unit="HWPUNIT"/>"#,
-            ty = spacing_type,
-            val = spacing_value,
+            r#"<hp:switch><hp:case hp:required-namespace="http://www.hancom.co.kr/hwpml/2016/HwpUnitChar">{case}</hp:case><hp:default>{default}</hp:default></hp:switch>"#,
+            case = branch(2),
+            default = branch(1),
         )
         .as_bytes(),
     );
@@ -1105,12 +1172,25 @@ fn emit_new_char_pr(id: u32, shape: &CharShape, out: &mut Vec<u8>) {
     out.extend_from_slice(strike_color.as_bytes());
     out.extend_from_slice(b"\"/>");
 
-    let underline_shape = if shape.underline_kind() != 0 { "SOLID" } else { "NONE" };
-    out.extend_from_slice(b"<hh:underline shape=\"");
-    out.extend_from_slice(underline_shape.as_bytes());
-    out.extend_from_slice(b"\" color=\"");
+    // `type` is what switches the underline on (BOTTOM / CENTER /
+    // TOP); with only `shape` Hancom draws nothing.
+    let underline_type = match shape.underline_kind() {
+        1 => "BOTTOM",
+        2 => "CENTER",
+        3 => "TOP",
+        _ => "NONE",
+    };
+    out.extend_from_slice(b"<hh:underline type=\"");
+    out.extend_from_slice(underline_type.as_bytes());
+    out.extend_from_slice(b"\" shape=\"SOLID\" color=\"");
     out.extend_from_slice(color_to_hex(shape.underline_color).as_bytes());
     out.extend_from_slice(b"\"/>");
+    if shape.is_superscript() {
+        out.extend_from_slice(b"<hh:supscript/>");
+    }
+    if shape.is_subscript() {
+        out.extend_from_slice(b"<hh:subscript/>");
+    }
 
     out.extend_from_slice(b"</hh:charPr>");
 }
@@ -1123,14 +1203,33 @@ fn emit_new_char_pr(id: u32, shape: &CharShape, out: &mut Vec<u8>) {
 /// shape: `slash` / `backSlash` / 4 borders + `diagonal` + `fillBrush`
 /// (when the IR's Fill is a solid color), matching what Hancom-
 /// authored docs ship.
-fn emit_new_border_fill(id: u32, fill: &BorderFill, out: &mut Vec<u8>) {
+pub(crate) fn emit_new_border_fill(id: u32, fill: &BorderFill, out: &mut Vec<u8>) {
     out.extend_from_slice(b"<hh:borderFill id=\"");
     out.extend_from_slice(id.to_string().as_bytes());
+    // HWP5 attribute: bit 0 3D, bit 1 shadow, bits 2-4 the "/"
+    // diagonal, bits 5-7 the "\" diagonal (which of the centre /
+    // below / above strokes are drawn).
+    let diagonal_kind = |bits: u16| match bits & 7 {
+        2 => "CENTER",
+        3 => "CENTER_BELOW",
+        6 => "CENTER_ABOVE",
+        7 => "ALL",
+        _ => "NONE",
+    };
     out.extend_from_slice(
-        b"\" threeD=\"0\" shadow=\"0\" centerLine=\"NONE\" breakCellSeparateLine=\"0\">",
+        format!(
+            concat!(
+                r#"" threeD="{}" shadow="{}" centerLine="NONE" breakCellSeparateLine="0">"#,
+                r#"<hh:slash type="{}" Crooked="0" isCounter="0"/>"#,
+                r#"<hh:backSlash type="{}" Crooked="0" isCounter="0"/>"#,
+            ),
+            fill.attribute & 1,
+            (fill.attribute >> 1) & 1,
+            diagonal_kind(fill.attribute >> 2),
+            diagonal_kind(fill.attribute >> 5),
+        )
+        .as_bytes(),
     );
-    out.extend_from_slice(b"<hh:slash type=\"NONE\" Crooked=\"0\" isCounter=\"0\"/>");
-    out.extend_from_slice(b"<hh:backSlash type=\"NONE\" Crooked=\"0\" isCounter=\"0\"/>");
     let names: [&[u8]; 4] = [
         b"leftBorder",
         b"rightBorder",
@@ -1168,24 +1267,40 @@ fn emit_border_element(name: &[u8], border: &Border, out: &mut Vec<u8>) {
     let kind_str = match border.kind {
         0 => "NONE",
         1 => "SOLID",
-        2 => "DASH",
-        3 => "DOT",
+        // 2 / 3 as Hangul's own HWP→HWPX conversion names them.
+        2 => "DOT",
+        3 => "DASH",
         4 => "DASH_DOT",
         5 => "DASH_DOT_DOT",
         6 => "LONG_DASH",
-        7 => "DOUBLE",
+        7 => "CIRCLE",
+        8 => "DOUBLE_SLIM",
+        9 => "SLIM_THICK",
+        10 => "THICK_SLIM",
+        11 => "SLIM_THICK_SLIM",
         _ => "SOLID",
     };
-    let width_mm = (border.width.max(1) as f32) / 10.0;
+    // HWP5 stores the thickness as an index into a fixed table, not
+    // as tenths of a millimetre.
+    const WIDTHS_MM: [&str; 16] = [
+        "0.1", "0.12", "0.15", "0.2", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "1.0", "1.5",
+        "2.0", "3.0", "4.0", "5.0",
+    ];
+    let width_mm = WIDTHS_MM[(border.width as usize).min(WIDTHS_MM.len() - 1)];
     let r = (border.color & 0xFF) as u8;
     let g = ((border.color >> 8) & 0xFF) as u8;
     let b = ((border.color >> 16) & 0xFF) as u8;
-    let color_hex = format!("#{r:02X}{g:02X}{b:02X}");
+    // 0xFFFFFFFF is HWP5's "no colour"; Hangul writes it as `none`.
+    let color_hex = if border.color == 0xFFFF_FFFF {
+        "none".to_string()
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    };
     out.extend_from_slice(b"<hh:");
     out.extend_from_slice(name);
     out.extend_from_slice(b" type=\"");
     out.extend_from_slice(kind_str.as_bytes());
-    out.extend_from_slice(format!("\" width=\"{width_mm:.2} mm\" color=\"").as_bytes());
+    out.extend_from_slice(format!("\" width=\"{width_mm} mm\" color=\"").as_bytes());
     out.extend_from_slice(color_hex.as_bytes());
     out.extend_from_slice(b"\"/>");
 }
@@ -1387,7 +1502,7 @@ mod tests {
 
     fn ps_with_align(bits: u8) -> ParaShape {
         let mut p = ParaShape::default();
-        p.attribute = bits as u32;
+        p.set_align(bits);
         p
     }
 
@@ -1493,7 +1608,7 @@ mod tests {
           </hh:head>"##;
         let mut doc = IrDocument::default();
         let mut cs = CharShape::default();
-        cs.attr = (1 << 21) | 0x0000_0004; // strike + underline kind=1
+        cs.attr = (1 << 18) | 0x0000_0004; // strike + underline kind=1
         cs.strike_color = Some(0x0000_00FF); // R=FF G=00 B=00 → "#FF0000"
         cs.underline_color = 0x00FF_0000; // R=00 G=00 B=FF → "#0000FF"
         doc.doc_info.char_shapes = vec![cs];
@@ -1620,7 +1735,7 @@ mod tests {
           </hh:head>"##;
         let mut doc = IrDocument::default();
         let mut cs = CharShape::default();
-        cs.attr = 1 << 21; // strike bit
+        cs.attr = 1 << 18; // strike bit
         cs.strike_color = Some(0x0000_00FF); // R=FF
         doc.doc_info.char_shapes = vec![cs];
         let out = rewrite_header_xml(xml, &doc).expect("rewrite");

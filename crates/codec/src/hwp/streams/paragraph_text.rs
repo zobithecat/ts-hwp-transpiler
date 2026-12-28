@@ -44,47 +44,68 @@ pub fn extract_text(rec: &Record) -> Result<String, IrError> {
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
 
+    let (out, _) = decode_units(&units);
+    String::from_utf16(&out)
+        .map_err(|e| IrError::Invalid(format!("PARA_TEXT UTF-16: {e}")))
+}
+
+/// For each raw UTF-16 unit offset in a PARA_TEXT record (plus one
+/// past the end), the matching UTF-16 offset in the decoded text.
+/// PARA_CHAR_SHAPE and PARA_LINE_SEG positions count raw units, where
+/// a tab or an object anchor takes 8; the decoded text holds one.
+pub fn raw_to_text_offsets(rec: &Record) -> Vec<u32> {
+    let units: Vec<u16> = rec
+        .data
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    decode_units(&units).1
+}
+
+/// Shared walker: decoded text units, and the raw→text offset table.
+///
+/// Control sizes follow HWP 5.0 spec table 6: `char` controls
+/// (0, 10, 13, 24–31) are one unit; `inline` (4–9, 19, 20) and
+/// `extended` (the rest below 32) are eight. TAB (9) is inline — its
+/// seven trailing units hold the tab width and leader, and reading
+/// them as text leaves stray glyphs after every tab.
+fn decode_units(units: &[u16]) -> (Vec<u16>, Vec<u32>) {
     let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let mut map: Vec<u32> = Vec::with_capacity(units.len() + 1);
     let mut i = 0;
     while i < units.len() {
         let u = units[i];
-        match u {
-            0x09 | 0x0A => {
-                out.push(u);
-                i += 1;
-            }
-            0x0D => {
-                // Paragraph break should not appear inside PARA_TEXT; skip
-                // defensively instead of erroring.
-                i += 1;
-            }
-            0x18 => { out.push(0x00AD); i += 1; }
-            0x1E => { out.push(0x00A0); i += 1; }
-            0x1F => { out.push(0x2003); i += 1; }
-            0x00..=0x1F => {
-                if i + EXTENDED_UNITS > units.len() {
-                    // Graceful stop rather than hard error. Real-world
-                    // HWP5 documents (observed on a 62 MB report
-                    // fixture) sometimes end PARA_TEXT with a stray
-                    // low-value unit that doesn't leave room for the
-                    // 8-unit extended payload — padding artefacts
-                    // from the authoring tool. Surface what we got so
-                    // far; the caller still gets the record's typed
-                    // view and the raw bytes stay in `raw_records`
-                    // for byte-equal round-trip.
-                    break;
-                }
-                out.push(OBJECT_REPLACEMENT);
-                i += EXTENDED_UNITS;
-            }
-            _ => {
-                out.push(u);
-                i += 1;
-            }
+        let (emit, width): (Option<u16>, usize) = match u {
+            0x0A => (Some(0x0A), 1),
+            // Paragraph break should not appear inside PARA_TEXT, and
+            // 0 / 25–29 are unused single-unit codes; skip them.
+            0x0D | 0x00 | 0x19..=0x1D => (None, 1),
+            0x18 => (Some(0x00AD), 1),
+            0x1E => (Some(0x00A0), 1),
+            0x1F => (Some(0x2003), 1),
+            0x09 => (Some(0x09), EXTENDED_UNITS),
+            0x01..=0x17 => (Some(OBJECT_REPLACEMENT), EXTENDED_UNITS),
+            _ => (Some(u), 1),
+        };
+        if i + width > units.len() {
+            // Graceful stop rather than hard error. Real-world HWP5
+            // documents (observed on a 62 MB report fixture)
+            // sometimes end PARA_TEXT with a stray low-value unit
+            // that doesn't leave room for the 8-unit payload. Surface
+            // what we got so far; the raw bytes stay in `raw_records`
+            // for byte-equal round-trip.
+            break;
         }
+        for _ in 0..width {
+            map.push(out.len() as u32);
+        }
+        out.extend(emit);
+        i += width;
     }
-    String::from_utf16(&out)
-        .map_err(|e| IrError::Invalid(format!("PARA_TEXT UTF-16: {e}")))
+    while map.len() <= units.len() {
+        map.push(out.len() as u32);
+    }
+    (out, map)
 }
 
 /// Inverse of [`extract_text`]: serialize `text` back into a raw
@@ -116,8 +137,16 @@ pub fn emit(text: &str) -> Result<Vec<u8>, IrError> {
         let units = c.encode_utf16(&mut buf);
         for u in units.iter().copied() {
             let emitted: u16 = match u {
-                // Inline controls that pass through (stay as HWP5 codes).
-                0x0009 | 0x000A => u,
+                // TAB is an 8-unit inline control: code, width (u32),
+                // leader + kind, padding, code. 4000 = Hancom's default
+                // tab stop; the viewer recomputes the real advance.
+                0x0009 => {
+                    for unit in [0x0009u16, 4000, 0, 0x0100, 0, 0, 0, 0x0009] {
+                        out.extend_from_slice(&unit.to_le_bytes());
+                    }
+                    continue;
+                }
+                0x000A => u,
                 // Unicode → HWP5 inline reverse map.
                 0x00A0 => 0x001E, // NBSP
                 0x00AD => 0x0018, // SOFT HYPHEN
@@ -163,9 +192,18 @@ mod tests {
     }
 
     #[test]
-    fn inline_tab_preserved() {
-        let data = [b'a', 0, 0x09, 0, b'b', 0];
-        assert_eq!(extract_text(&rec(data.to_vec())).unwrap(), "a\tb");
+    fn inline_tab_consumes_its_payload() {
+        // 'a' + TAB (8 units: code, width, leader, padding, code) + 'b'.
+        let mut data = utf16le("a");
+        for unit in [0x09u16, 500, 0, 0x0100, 0, 0, 0, 0x09] {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        data.extend_from_slice(&utf16le("b"));
+        let r = rec(data);
+        assert_eq!(extract_text(&r).unwrap(), "a\tb");
+        // raw offsets 0 | 1..=8 (tab) | 9 ('b') | 10 (end)
+        let map = raw_to_text_offsets(&r);
+        assert_eq!((map[0], map[1], map[8], map[9], map[10]), (0, 1, 1, 2, 3));
     }
 
     #[test]
@@ -229,7 +267,8 @@ mod tests {
     #[test]
     fn emit_tab_preserved_inline() {
         let bytes = emit("a\tb").unwrap();
-        assert_eq!(bytes, vec![b'a', 0, 0x09, 0, b'b', 0]);
+        assert_eq!(bytes.len(), 2 + 16 + 2);
+        assert_eq!(extract_text(&rec(bytes)).unwrap(), "a\tb");
     }
 
     #[test]
@@ -286,7 +325,10 @@ mod tests {
         let original = {
             let mut v = Vec::new();
             v.extend_from_slice(&utf16le("안"));
-            v.extend_from_slice(&[0x09, 0]); // tab
+            // tab: 8-unit inline control in `emit`'s canonical form
+            for unit in [0x09u16, 4000, 0, 0x0100, 0, 0, 0, 0x09] {
+                v.extend_from_slice(&unit.to_le_bytes());
+            }
             v.extend_from_slice(&utf16le("녕"));
             v.extend_from_slice(&[0x1E, 0]); // NBSP
             v.extend_from_slice(&utf16le("하"));

@@ -1269,7 +1269,7 @@ mod tests {
         use hwp_transpiler_core::ir::ParaShape;
         let mut doc = IrDocument::default();
         let mut center = ParaShape::default();
-        center.attribute = 3; // CENTER
+        center.set_align(3); // CENTER
         doc.doc_info.para_shapes.push(center);
         doc.doc_info.styles = vec![style("본문")];
         doc.sections.push(Section {
@@ -1296,7 +1296,7 @@ mod tests {
         use hwp_transpiler_core::ir::ParaShape;
         let mut doc = IrDocument::default();
         let mut left = ParaShape::default();
-        left.attribute = 1; // LEFT
+        left.set_align(1); // LEFT
         doc.doc_info.para_shapes.push(left);
         doc.doc_info.styles = vec![style("본문")];
         doc.sections.push(Section {
@@ -1325,7 +1325,7 @@ mod tests {
         use hwp_transpiler_core::ir::ParaShape;
         let mut doc = IrDocument::default();
         let mut right = ParaShape::default();
-        right.attribute = 2; // RIGHT
+        right.set_align(2); // RIGHT
         doc.doc_info.para_shapes.push(right);
         doc.doc_info.styles = vec![style("본문"), style("개요 2")];
         doc.sections.push(Section {
@@ -1591,7 +1591,7 @@ mod tests {
     fn strike_shape() -> CharShape {
         let mut s = CharShape::default();
         s.base_size = 1000;
-        s.attr = 1 << 21;
+        s.attr = 1 << 18;
         s
     }
 

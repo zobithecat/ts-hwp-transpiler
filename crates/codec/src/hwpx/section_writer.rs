@@ -188,7 +188,11 @@ pub fn write_section_xml(
     // decide the body width, and a different body width re-wraps
     // every line on re-layout; a separate zero-text carrier
     // paragraph would also add a phantom blank line at the top.
-    let prolog = section.sec_pr_xml.as_deref();
+    let synthesised = match section.sec_pr_xml {
+        Some(_) => None,
+        None => sec_pr_from_hwp5_records(section),
+    };
+    let prolog = section.sec_pr_xml.as_deref().or(synthesised.as_deref());
     if prolog.is_none() || section.paragraphs.is_empty() {
         // No captured prolog (HWP5 / from-scratch), or nothing to
         // fold it into — fall back to the synthetic A4 carrier.
@@ -212,6 +216,76 @@ pub fn write_section_xml(
 
     out.push_str("</hs:sec>");
     Ok(out.into_bytes())
+}
+
+/// Build the section prolog (`<hp:secPr>` + column definition) for a
+/// HWP5-sourced section from its `PAGE_DEF` / `PAGE_BORDER_FILL`
+/// records, so the paper size and margins survive into HWPX. Without
+/// it the generic A4 carrier below decides the body width, and any
+/// table laid out for the real width overflows the page. `None` when
+/// the section carries no `PAGE_DEF` (from-scratch documents).
+pub(crate) fn sec_pr_from_hwp5_records(section: &Section) -> Option<String> {
+    const PAGE_DEF: u16 = 0x0049;
+    const PAGE_BORDER_FILL: u16 = 0x004B;
+    let records = || {
+        section
+            .raw_records
+            .iter()
+            .chain(section.paragraphs.first().into_iter().flat_map(|p| p.raw_records.iter()))
+    };
+    let def = records().find(|r| r.tag == PAGE_DEF && r.data.len() >= 40)?;
+    let u = |i: usize| u32::from_le_bytes(def.data[i..i + 4].try_into().unwrap());
+    let attr = u(36);
+    let landscape = if attr & 1 != 0 { "NARROWLY" } else { "WIDELY" };
+    let gutter_type = match (attr >> 1) & 3 {
+        1 => "LEFT_RIGHT",
+        2 => "TOP_BOTTOM",
+        _ => "LEFT_ONLY",
+    };
+
+    let mut out = String::new();
+    out.push_str(concat!(
+        r#"<hp:secPr id="" textDirection="HORIZONTAL" spaceColumns="1134" tabStop="8000" tabStopVal="4000" tabStopUnit="HWPUNIT" outlineShapeIDRef="0" memoShapeIDRef="0" textVerticalWidthHead="0" masterPageCnt="0">"#,
+        r#"<hp:grid lineGrid="0" charGrid="0" wonggojiFormat="0"/>"#,
+        r#"<hp:startNum pageStartsOn="BOTH" page="0" pic="0" tbl="0" equation="0"/>"#,
+        r#"<hp:visibility hideFirstHeader="0" hideFirstFooter="0" hideFirstMasterPage="0" border="SHOW_ALL" fill="SHOW_ALL" hideFirstPageNum="0" hideFirstEmptyLine="0" showLineNumber="0"/>"#,
+        r#"<hp:lineNumberShape restartType="0" countBy="0" distance="0" startNumber="0"/>"#,
+    ));
+    out.push_str(&format!(
+        r#"<hp:pagePr landscape="{landscape}" width="{w}" height="{h}" gutterType="{gutter_type}"><hp:margin header="{hd}" footer="{ft}" gutter="{g}" left="{l}" right="{r}" top="{t}" bottom="{b}"/></hp:pagePr>"#,
+        w = u(0), h = u(4), l = u(8), r = u(12), t = u(16), b = u(20),
+        hd = u(24), ft = u(28), g = u(32),
+    ));
+    out.push_str(concat!(
+        r##"<hp:footNotePr><hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar=")" supscript="0"/><hp:noteLine length="-1" type="SOLID" width="0.12 mm" color="#000000"/><hp:noteSpacing betweenNotes="850" belowLine="567" aboveLine="850"/><hp:numbering type="CONTINUOUS" newNum="1"/><hp:placement place="EACH_COLUMN" beneathText="0"/></hp:footNotePr>"##,
+        r##"<hp:endNotePr><hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar=")" supscript="0"/><hp:noteLine length="-1" type="SOLID" width="0.12 mm" color="#000000"/><hp:noteSpacing betweenNotes="0" belowLine="0" aboveLine="0"/><hp:numbering type="CONTINUOUS" newNum="1"/><hp:placement place="END_OF_DOCUMENT" beneathText="0"/></hp:endNotePr>"##,
+    ));
+    // PAGE_BORDER_FILL: u32 attr, 4 × u16 offsets (L R T B), u16 fill id;
+    // one record each for both / even / odd pages, in that order.
+    let borders: Vec<_> = records()
+        .filter(|r| r.tag == PAGE_BORDER_FILL && r.data.len() >= 14)
+        .collect();
+    for (kind, rec) in ["BOTH", "EVEN", "ODD"].iter().zip(borders) {
+        let a = u32::from_le_bytes(rec.data[0..4].try_into().unwrap());
+        let h = |i: usize| u16::from_le_bytes(rec.data[i..i + 2].try_into().unwrap());
+        if h(12) == 0 {
+            continue; // id 0 = no fill; a dangling ref breaks strict viewers
+        }
+        out.push_str(&format!(
+            r#"<hp:pageBorderFill type="{kind}" borderFillIDRef="{id}" textBorder="{tb}" headerInside="{hi}" footerInside="{fi}" fillArea="{fa}"><hp:offset left="{l}" right="{r}" top="{t}" bottom="{b}"/></hp:pageBorderFill>"#,
+            id = h(12),
+            tb = if a & 1 != 0 { "PAPER" } else { "CONTENT" },
+            hi = (a >> 1) & 1,
+            fi = (a >> 2) & 1,
+            fa = match (a >> 3) & 3 { 1 => "PAGE", 2 => "BORDER", _ => "PAPER" },
+            l = h(4), r = h(6), t = h(8), b = h(10),
+        ));
+    }
+    out.push_str(concat!(
+        r#"</hp:secPr>"#,
+        r#"<hp:ctrl><hp:colPr id="" type="NEWSPAPER" layout="LEFT" colCount="1" sameSz="1" sameGap="0"/></hp:ctrl>"#,
+    ));
+    Some(out)
 }
 
 /// Default A4-portrait section properties paragraph. Page size and
@@ -312,7 +386,11 @@ fn emit_paragraph(
     // Section prolog (`<hp:secPr>` + colPr ctrl) rides in its own
     // leading run of the first content paragraph — Hancom's layout.
     if let Some(prolog) = prolog {
-        out.push_str(r#"<hp:run charPrIDRef="0">"#);
+        // The run takes the paragraph's own character shape: on an
+        // otherwise empty first line it is what sets the line height,
+        // and slot 0 is usually a larger body font.
+        let cs = para.char_shape_runs.first().map_or(0, |r| r.char_shape_id);
+        out.push_str(&format!(r#"<hp:run charPrIDRef="{cs}">"#));
         out.push_str(prolog);
         out.push_str("</hp:run>");
     }
@@ -350,18 +428,31 @@ fn emit_paragraph(
 fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: &BinLookup) {
     let text_u16: Vec<u16> = para.text.encode_utf16().collect();
     let total = text_u16.len() as u32;
+    // HWP5 run boundaries count raw PARA_TEXT units (a tab or object
+    // anchor is 8), not units of the decoded text. Translate them, or
+    // every style change after a tab lands 7 characters late.
+    const PARA_TEXT: u16 = 0x0043;
+    let offsets = para
+        .raw_records
+        .iter()
+        .find(|r| r.tag == PARA_TEXT)
+        .map(crate::hwp::streams::paragraph_text::raw_to_text_offsets);
+    let at = |raw: u32| match &offsets {
+        Some(map) => map.get(raw as usize).copied().unwrap_or(total),
+        None => raw,
+    };
     for (i, run) in para.char_shape_runs.iter().enumerate() {
         let end = para
             .char_shape_runs
             .get(i + 1)
-            .map(|r| r.start)
+            .map(|r| at(r.start))
             .unwrap_or(total);
         let is_last = i + 1 == para.char_shape_runs.len();
         emit_run_with_range(
             para,
             out,
             run.char_shape_id,
-            Some((run.start, end, &text_u16)),
+            Some((at(run.start), end, &text_u16)),
             if is_last { para.controls.len() } else { 0 },
             bin_lookup,
         );
@@ -429,30 +520,69 @@ fn emit_run_with_range(
 /// Split on `\n` boundaries, emitting `<hp:lineBreak/>` between
 /// segments. Matches HWPX convention where in-paragraph line breaks
 /// are their own self-closing element rather than embedded whitespace.
+///
+/// Both `<hp:lineBreak/>` and `<hp:tab/>` go INSIDE the `<hp:t>`, the
+/// way Hancom writes them. As siblings between two `<hp:t>` elements
+/// Hancom drops them, and a literal tab character in the text is not
+/// a tab stop either.
 fn emit_text_with_linebreaks(text: &str, out: &mut String) {
-    let mut first = true;
-    for part in text.split('\n') {
-        if !first {
-            out.push_str("<hp:lineBreak/>");
-        }
-        first = false;
-        if !part.is_empty() {
-            out.push_str("<hp:t>");
-            out.push_str(&escape_xml(part));
-            out.push_str("</hp:t>");
-        }
+    out.push_str("<hp:t>");
+    // U+00A0 / U+2003 are how the HWP5 reader spells the non-breaking
+    // and fixed-width blanks (0x1E / 0x1F). Hancom writes them as
+    // elements; as plain characters they stretch with justification
+    // like any other space and the lines break elsewhere.
+    let mut rest = text;
+    while let Some((i, c)) = rest
+        .char_indices()
+        .find(|(_, c)| matches!(c, '\n' | '\t' | '\u{00A0}' | '\u{2003}'))
+    {
+        out.push_str(&escape_xml(&rest[..i]));
+        out.push_str(match c {
+            '\n' => "<hp:lineBreak/>",
+            '\u{00A0}' => "<hp:nbSpace/>",
+            '\u{2003}' => "<hp:fwSpace/>",
+            _ => r#"<hp:tab width="4000" leader="0" type="1"/>"#,
+        });
+        rest = &rest[i + c.len_utf8()..];
     }
+    out.push_str(&escape_xml(rest));
+    out.push_str("</hp:t>");
 }
 
 fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
+    // Placement comes from the source's object header when there is
+    // one. The fallbacks describe a plain inline table and are only
+    // right for tables built from scratch: applied to a real document
+    // they add an outer margin the author never set and pin floating
+    // tables into the text line, which shifts everything below.
+    let l = t.layout;
+    let a = l.map_or(0, |l| l.attribute);
+    let pick = |shift: u32, mask: u32, names: &[&'static str], default: &'static str| {
+        l.and_then(|_| names.get(((a >> shift) & mask) as usize).copied())
+            .unwrap_or(default)
+    };
     out.push_str(&format!(
         concat!(
-            r#"<hp:tbl id="0" zOrder="0" numberingType="TABLE" "#,
-            r#"textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" "#,
-            r#"dropcapstyle="None" pageBreak="CELL" repeatHeader="1" "#,
+            r#"<hp:tbl id="0" zOrder="{z}" numberingType="TABLE" "#,
+            r#"textWrap="{wrap}" textFlow="{flow}" lock="0" "#,
+            r#"dropcapstyle="None" pageBreak="{brk}" repeatHeader="{rep}" "#,
             r#"rowCnt="{rows}" colCnt="{cols}" cellSpacing="{spacing}" "#,
             r#"borderFillIDRef="{border}" noAdjust="0">"#,
         ),
+        z = l.map_or(0, |l| l.z_order),
+        wrap = pick(21, 7, &["SQUARE", "TOP_AND_BOTTOM", "BEHIND_TEXT", "IN_FRONT_OF_TEXT"], "TOP_AND_BOTTOM"),
+        flow = pick(24, 3, &["BOTH_SIDES", "LEFT_ONLY", "RIGHT_ONLY", "LARGEST_ONLY"], "BOTH_SIDES"),
+        // TABLE attribute bits 0-1: split at page boundary; bit 2:
+        // repeat the header row. From-scratch tables (attribute 0,
+        // no layout) keep the permissive defaults. HWP5's 2 is
+        // HWPX "CELL" — checked in Hangul 2014: written as "TABLE",
+        // a row that fits at the page bottom moves to the next page.
+        brk = match (l.is_some(), t.attribute & 3) {
+            (false, _) | (true, 2) => "CELL",
+            (true, 1) => "TABLE",
+            (true, _) => "NONE",
+        },
+        rep = if l.is_some() { (t.attribute >> 2) & 1 } else { 1 },
         rows = t.rows,
         cols = t.cols,
         spacing = t.cell_spacing,
@@ -463,9 +593,9 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
     // every Hancom-authored `<hp:tbl>` carries these four layout
     // children right after the opening tag. Without them viewers
     // can't determine the table's bounding box or anchor and fall
-    // back to broken zero-size rendering. Compute the table extent
-    // from cell widths/heights; clamp to 1 HWPU so a degenerate
-    // empty table still emits structurally-valid attributes.
+    // back to broken zero-size rendering. Without a source size,
+    // compute the extent from cell widths/heights; clamp to 1 HWPU
+    // so a degenerate empty table still emits valid attributes.
     let table_w: u32 = t
         .cells
         .iter()
@@ -484,17 +614,29 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
         })
         .sum::<u32>()
         .max(1);
+    let om = l.map_or([283; 4], |l| l.out_margin);
     out.push_str(&format!(
         concat!(
             r#"<hp:sz width="{w}" widthRelTo="ABSOLUTE" height="{h}" heightRelTo="ABSOLUTE" protect="0"/>"#,
-            r#"<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" "#,
-            r#"allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA" "#,
-            r#"vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>"#,
-            r#"<hp:outMargin left="283" right="283" top="283" bottom="283"/>"#,
+            r#"<hp:pos treatAsChar="{tac}" affectLSpacing="{als}" flowWithText="{fwt}" "#,
+            r#"allowOverlap="{ovl}" holdAnchorAndSO="0" vertRelTo="{vrel}" horzRelTo="{hrel}" "#,
+            r#"vertAlign="{valign}" horzAlign="{halign}" vertOffset="{voff}" horzOffset="{hoff}"/>"#,
+            r#"<hp:outMargin left="{ol}" right="{or}" top="{ot}" bottom="{ob}"/>"#,
             r#"<hp:inMargin left="{il}" right="{ir}" top="{it}" bottom="{ib}"/>"#,
         ),
-        w = table_w,
-        h = table_h,
+        w = l.map_or(table_w, |l| l.width.max(1)),
+        h = l.map_or(table_h, |l| l.height.max(1)),
+        tac = if l.is_some() { a & 1 } else { 1 },
+        als = (a >> 2) & 1,
+        fwt = if l.is_some() { (a >> 13) & 1 } else { 1 },
+        ovl = (a >> 14) & 1,
+        vrel = pick(3, 3, &["PAPER", "PAGE", "PARA"], "PARA"),
+        hrel = pick(8, 3, &["PAPER", "PAGE", "COLUMN", "PARA"], "PARA"),
+        valign = pick(5, 7, &["TOP", "CENTER", "BOTTOM", "INSIDE", "OUTSIDE"], "TOP"),
+        halign = pick(10, 7, &["LEFT", "CENTER", "RIGHT", "INSIDE", "OUTSIDE"], "LEFT"),
+        voff = l.map_or(0, |l| l.vert_offset),
+        hoff = l.map_or(0, |l| l.horz_offset),
+        ol = om[0], or = om[1], ot = om[2], ob = om[3],
         // Source inner padding when captured; the Hancom default
         // (141 all round) only for from-scratch tables. A different
         // padding changes each cell's text width → re-wrap.
@@ -517,7 +659,7 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
         }
         out.push_str("<hp:tr>");
         for cell in row_cells {
-            emit_cell(cell, out, bin_lookup);
+            emit_cell(cell, out, bin_lookup, t.layout.is_some());
         }
         out.push_str("</hp:tr>");
     }
@@ -525,21 +667,41 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
     out.push_str("</hp:tbl>");
 }
 
-fn emit_cell(cell: &TableCell, out: &mut String, bin_lookup: &BinLookup) {
+fn emit_cell(cell: &TableCell, out: &mut String, bin_lookup: &BinLookup, hwp5_source: bool) {
     out.push_str(&format!(
         concat!(
-            r#"<hp:tc name="" header="0" hasMargin="0" protect="0" "#,
+            r#"<hp:tc name="" header="{header}" hasMargin="{margin}" protect="0" "#,
             r#"editable="0" dirty="0" borderFillIDRef="{border}">"#,
         ),
+        // For HWP5-sourced cells `property` holds the upper half of
+        // the list-header attribute: bit 0 (= attribute bit 16) "cell
+        // has its own inner margin", bits 5-6 (= 21-22) vertical
+        // alignment. Other sources leave it 0 and get the defaults.
+        // Bit 18 marks a title cell — the row a table with
+        // `repeatHeader` reprints at the top of each page it spans.
+        header = if hwp5_source { (cell.property >> 18) & 1 } else { 0 },
+        margin = if hwp5_source { cell.property & 1 } else { 0 },
         border = cell.border_fill_id,
     ));
+    let vert_align = match (hwp5_source, (cell.property >> 5) & 3) {
+        (true, 0) => "TOP",
+        (true, 2) => "BOTTOM",
+        _ => "CENTER",
+    };
 
     // Cell paragraphs live inside `<hp:subList>`. Reuse the top-
     // level paragraph emitter so cell bodies share the exact same
     // rules (runs, linebreaks, nested tables).
-    out.push_str(
-        r#"<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">"#,
-    );
+    // List-header bits 3-4: how an over-long line is handled —
+    // wrap, squeeze the letter spacing to stay on one line, or keep.
+    let line_wrap = match (hwp5_source, (cell.property >> 3) & 3) {
+        (true, 1) => "SQUEEZE",
+        (true, 2) => "KEEP",
+        _ => "BREAK",
+    };
+    out.push_str(&format!(
+        r#"<hp:subList id="" textDirection="HORIZONTAL" lineWrap="{line_wrap}" vertAlign="{vert_align}" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">"#,
+    ));
     for (i, p) in cell.paragraphs.iter().enumerate() {
         emit_paragraph(p, out, i as u32, bin_lookup, None);
     }
@@ -564,10 +726,12 @@ fn emit_cell(cell: &TableCell, out: &mut String, bin_lookup: &BinLookup) {
     // Use IR padding when it's nonzero; otherwise fall back to
     // Hancom's standard 510 (left/right) / 141 (top/bottom) HWPU.
     let pad = cell.padding_hwpu;
-    let pad_l = if pad[0] > 0 { pad[0] as i32 } else { 510 };
-    let pad_r = if pad[1] > 0 { pad[1] as i32 } else { 510 };
-    let pad_t = if pad[2] > 0 { pad[2] as i32 } else { 141 };
-    let pad_b = if pad[3] > 0 { pad[3] as i32 } else { 141 };
+    // A zero from an HWP5 cell is an authored zero, not "unset".
+    let or = |v: u16, default: i32| if v > 0 || hwp5_source { v as i32 } else { default };
+    let pad_l = or(pad[0], 510);
+    let pad_r = or(pad[1], 510);
+    let pad_t = or(pad[2], 141);
+    let pad_b = or(pad[3], 141);
     out.push_str(&format!(
         r#"<hp:cellMargin left="{l}" right="{r}" top="{t}" bottom="{b}"/>"#,
         l = pad_l,
@@ -770,7 +934,7 @@ mod tests {
         s.paragraphs.push(para_with_text("line1\nline2"));
         let xml = write_section_xml(&s, &[], &ShapeRefBounds::unbounded()).expect("emit");
         let s = std::str::from_utf8(&xml).unwrap();
-        assert!(s.contains("<hp:t>line1</hp:t><hp:lineBreak/><hp:t>line2</hp:t>"));
+        assert!(s.contains("<hp:t>line1<hp:lineBreak/>line2</hp:t>"));
     }
 
     #[test]
