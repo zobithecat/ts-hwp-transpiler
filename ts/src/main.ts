@@ -492,18 +492,16 @@ async function handleMarkdownFile(
   //
   // New exports stamp their asset mode (`assets=none` / `assets=split`)
   // right under the format header, so only a stamped split body hard-
-  // blocks. A text-only (`assets=none`) export imports silently — the
-  // user chose that trade-off at export time. Legacy exports carry no
-  // stamp and a text-only body is byte-identical to a split body, so
-  // those import with a warning instead of a false-positive block.
-  // Inline-mode exports carry the assets footer in the same file.
+  // blocks. Exports without images (`assets=none`) and inline ones
+  // carry the footer in the same file. One without it is an older
+  // text-only export or an unstamped split body: it imports with a
+  // warning.
   let missingAssetFooterWarning = false;
   if (sourceOverride !== "md+assets" && detectMdKind(text) === "llm") {
     const stampedSplit = text.includes(
       "<!-- hwp-transpiler: assets=split -->",
     );
-    const stampedNone = text.includes("<!-- hwp-transpiler: assets=none -->");
-    const hasInlineFooter = text.includes("<!-- hwp-transpiler: assets -->");
+    const hasFooter = text.includes("<!-- hwp-transpiler: assets -->");
     if (stampedSplit) {
       setStatus(
         "이 .md는 분리(split) 모드 본문입니다. 서식·이미지가 든 .assets.md 동반 파일과 두 파일을 동시에 업로드하세요 — 단독 변환 시 표·문단 서식이 전부 소실됩니다.",
@@ -511,7 +509,7 @@ async function handleMarkdownFile(
       );
       return;
     }
-    missingAssetFooterWarning = !stampedNone && !hasInlineFooter;
+    missingAssetFooterWarning = !hasFooter;
   }
   // Editor iframe has nothing to consume from a .md upload, so
   // clear any leftover buffer state from a previous HWP load.
@@ -554,7 +552,7 @@ async function handleMarkdownFile(
   const ms = Math.round(performance.now() - started);
   setStatus(
     missingAssetFooterWarning
-      ? `loaded .md in ${ms}ms · ${text.length.toLocaleString()} chars — ⚠️ 서식 푸터가 없는 .md입니다. split 모드 본문이라면 .assets.md와 함께 다시 업로드하세요. 텍스트만 내보내기라면 정상이며, 표·문단 서식은 기본값으로 재구성됩니다.`
+      ? `loaded .md in ${ms}ms · ${text.length.toLocaleString()} chars — ⚠️ 서식 정보가 없는 .md라서 표·문단 서식이 기본값으로 재구성됩니다. 분리 모드 본문이라면 .assets.md와 함께 다시 업로드하고, 예전에 텍스트만 내보낸 파일이라면 원본에서 다시 내보내세요.`
       : `loaded .md in ${ms}ms · ${text.length.toLocaleString()} chars`,
   );
   renderFileChip({

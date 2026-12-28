@@ -220,8 +220,15 @@ fn parse_run<R: BufRead>(
             Event::End(e) if local_name_bytes(e.name().as_ref()) == "run" => break,
             Event::Start(e) => match local_name(&e) {
                 "t" => {
-                    let text = read_text_content(reader, b"t")?;
+                    let base = utf16_len(&para.text);
+                    let mut inside = Vec::new();
+                    let text = read_text_content(reader, b"t", &mut inside)?;
                     para.text.push_str(&text);
+                    para.inline_xml.extend(inside.into_iter().map(|(at, xml)| InlineXml {
+                        at: base + at,
+                        xml,
+                        char_shape: Some(shape_id),
+                    }));
                 }
                 "tbl" => {
                     let table = parse_table(reader, &e)?;
@@ -253,7 +260,7 @@ fn parse_run<R: BufRead>(
                 | "container" => {
                     let (shell, bodies) = parse_shell(reader, &e)?;
                     if bodies.is_empty() {
-                        push_xml(para, shell.concat());
+                        push_xml(para, shell.concat(), shape_id);
                     } else {
                         para.text.push(crate::inline_objects::MARK);
                         para.controls.push(Control {
@@ -272,12 +279,12 @@ fn parse_run<R: BufRead>(
                     let xml = element_xml(reader, &e)?;
                     match columns_in(&xml)? {
                         Some(columns) => para.controls.push(super::columns::control(columns)),
-                        None => push_xml(para, xml),
+                        None => push_xml(para, xml, shape_id),
                     }
                 }
                 _ => {
                     let xml = element_xml(reader, &e)?;
-                    push_xml(para, xml);
+                    push_xml(para, xml, shape_id);
                 }
             },
             Event::Empty(e) => match local_name(&e) {
@@ -286,7 +293,7 @@ fn parse_run<R: BufRead>(
                 _ => {
                     let mut xml = Writer::new(Vec::new());
                     write_xml(&mut xml, Event::Empty(e))?;
-                    push_xml(para, take_xml(&mut xml)?);
+                    push_xml(para, take_xml(&mut xml)?, shape_id);
                 }
             },
             Event::Eof => {
@@ -302,9 +309,9 @@ fn parse_run<R: BufRead>(
 }
 
 /// Keep an element without a typed form at the current end of the text.
-fn push_xml(para: &mut Paragraph, xml: String) {
+fn push_xml(para: &mut Paragraph, xml: String, char_shape: u32) {
     let at = utf16_len(&para.text);
-    para.inline_xml.push(InlineXml { at, xml });
+    para.inline_xml.push(InlineXml { at, xml, char_shape: Some(char_shape) });
 }
 
 fn write_xml(w: &mut Writer<Vec<u8>>, e: Event) -> Result<(), IrError> {
@@ -455,7 +462,7 @@ fn parse_equation<R: BufRead>(
         {
             Event::End(e) if local_name_bytes(e.name().as_ref()) == "equation" => break,
             Event::Start(e) if local_name(&e) == "script" => {
-                eq.script = read_text_content(reader, b"script")?;
+                eq.script = read_text_content(reader, b"script", &mut Vec::new())?;
             }
             Event::Start(e) => skip_until_close(reader, e.name().as_ref())?,
             Event::Empty(e) => {
@@ -600,6 +607,7 @@ fn parse_table<R: BufRead>(
         border_fill_id: u32_attr(start, "borderFillIDRef").unwrap_or(0) as u16,
         cell_spacing: u32_attr(start, "cellSpacing").unwrap_or(0) as i16,
         no_adjust: u32_attr(start, "noAdjust").unwrap_or(0) != 0,
+        locked: u32_attr(start, "lock").unwrap_or(0) != 0,
         ..TableControl::default()
     };
     // Placement, split mode and header repeat, packed into the same
@@ -726,6 +734,12 @@ fn parse_cell<R: BufRead>(
         // vertical align, 16 own margin, 18 header (title) cell.
         property: (u32_attr(start, "hasMargin").unwrap_or(0) & 1) << 16
             | (u32_attr(start, "header").unwrap_or(0) & 1) << 18,
+        name: start
+            .attributes()
+            .flatten()
+            .find(|a| a.key.as_ref() == b"name")
+            .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+            .filter(|v| !v.is_empty()),
         ..TableCell::default()
     };
     let mut buf = Vec::new();
@@ -807,7 +821,11 @@ fn parse_sub_list<R: BufRead>(reader: &mut Reader<R>) -> Result<Vec<Paragraph>, 
                     let mut unused = Vec::new();
                     para.controls.retain(|c| match super::columns::definition(c) {
                         Some(data) => {
-                            unused.push(InlineXml { at: 0, xml: super::columns::to_xml(data) });
+                            unused.push(InlineXml {
+                                at: 0,
+                                xml: super::columns::to_xml(data),
+                                char_shape: None,
+                            });
                             false
                         }
                         None => true,
@@ -920,9 +938,14 @@ fn local_name_bytes(bytes: &[u8]) -> &str {
 /// Handles Text, CData, and entity references; re-enters the parser
 /// on nested non-text elements (treated as plain passthrough —
 /// `<hp:t>` doesn't legitimately nest structural children).
+///
+/// `inside` gets what the text itself can't say, with the UTF-16
+/// offset it stands at: highlighter marks, and how far a tab reaches
+/// (the tab is in the text as well).
 fn read_text_content<R: BufRead>(
     reader: &mut Reader<R>,
     local_end: &[u8],
+    inside: &mut Vec<(u32, String)>,
 ) -> Result<String, IrError> {
     let mut out = String::new();
     let mut buf = Vec::new();
@@ -943,12 +966,28 @@ fn read_text_content<R: BufRead>(
             // Hancom nests these inside `<hp:t>`:
             // `<hp:t>first<hp:lineBreak/>second</hp:t>`.
             Event::Empty(e) | Event::Start(e) if local_name(&e) == "lineBreak" => out.push('\n'),
-            Event::Empty(e) | Event::Start(e) if local_name(&e) == "tab" => out.push('\t'),
+            Event::Empty(e) | Event::Start(e) if local_name(&e) == "tab" => {
+                let mut xml = Writer::new(Vec::new());
+                write_xml(&mut xml, Event::Empty(e))?;
+                let xml = take_xml(&mut xml)?;
+                if xml != super::section_writer::PLAIN_TAB {
+                    inside.push((utf16_len(&out), xml));
+                }
+                out.push('\t');
+            }
             Event::Empty(e) | Event::Start(e) if local_name(&e) == "nbSpace" => {
                 out.push('\u{00A0}')
             }
             Event::Empty(e) | Event::Start(e) if local_name(&e) == "fwSpace" => {
                 out.push('\u{2003}')
+            }
+            Event::Empty(e) => {
+                let mut xml = Writer::new(Vec::new());
+                write_xml(&mut xml, Event::Empty(e))?;
+                let xml = take_xml(&mut xml)?;
+                if super::section_writer::stands_in_text(&xml) {
+                    inside.push((utf16_len(&out), xml));
+                }
             }
             Event::End(e) if local_name_bytes(e.name().as_ref()).as_bytes() == local_end => {
                 break;

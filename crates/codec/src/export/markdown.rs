@@ -97,9 +97,11 @@ pub struct MdOptions {
 /// Where embedded picture bytes go in MD output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AssetMode {
-    /// No asset emit. Pictures still appear as `FIGURE` records (LLM)
-    /// or `![](placeholder)` (human path) but the binary bytes don't
-    /// ride along. Default for back-compat with the existing CLI.
+    /// No image data. Pictures still appear as `FIGURE` records (LLM)
+    /// or `![](placeholder)` (human path). The LLM footer carries the
+    /// rest of the document's look in the same file, so only the
+    /// images are missing from what is restored: an empty frame stands
+    /// where each was.
     #[default]
     None,
     /// Append `<!-- hwp-transpiler: assets -->` + `ASSET[…]` /

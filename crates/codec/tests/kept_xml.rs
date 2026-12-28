@@ -290,17 +290,154 @@ fn boxed_digits_are_no_edit() {
     assert_in(&restore(&format!("{edited}\n\n{assets}")), "<hp:t>\u{F02B1} 내용</hp:t>");
 }
 
-#[test]
-fn text_only_export_names_no_parts() {
+/// A picture in the body, one in a table cell, a field and a caption.
+fn with_pictures() -> (String, IrDocument) {
     let caption = p("", &format!("<hp:t>그림 </hp:t>{NUMBER}<hp:t>. 제목</hp:t>"));
-    let (_, doc) = document(&format!("{}{}", p("", &picture(&caption)), p("", &field(1, "30"))));
-    let (main, assets) = export(&doc, true, false);
-    assert!(assets.is_empty());
-    assert!(!main.contains("ctrls=") && !main.contains(",xml="));
-    let xml = restore(&main);
+    let cell = p("", &picture(""));
+    document(&[p("", &picture(&caption)), p("", &table(&cell)), p("", &field(1, "30"))].concat())
+}
+
+fn without_objects(xml: &str) -> String {
+    let mut out = xml.to_string();
+    for tag in ["pic", "rect"] {
+        while let Some(at) = out.find(&format!("<hp:{tag} ")) {
+            let close = format!("</hp:{tag}>");
+            let end = at + out[at..].find(&close).unwrap() + close.len();
+            out.replace_range(at..end, "#");
+        }
+    }
+    out
+}
+
+#[test]
+fn an_export_without_images_loses_nothing_else() {
+    let (section, doc) = with_pictures();
+    for editable in [false, true] {
+        let (main, assets) = export(&doc, editable, false);
+        assert!(assets.is_empty(), "one file");
+        assert!(!main.contains("ASSET[") && !main.contains(PIXEL));
+
+        let mut parts = archive_of(&import(&main));
+        assert!(!parts.entry_names().iter().any(|n| n.starts_with("BinData/")));
+        let mut part = |name: &str| String::from_utf8(parts.read_part(name).unwrap()).unwrap();
+        assert!(!part("Contents/content.hpf").contains("BinData/"));
+        let xml = part(SECTION);
+        assert!(!xml.contains("<hp:pic ") && !xml.contains("binaryItemIDRef"));
+        assert_eq!(xml.matches("<hp:rect ").count(), 2);
+        assert_in(&xml, "<hp:fieldBegin ");
+        assert_in(&xml, "<hp:caption ");
+
+        let with_images = if editable { rebuilt(&doc, same) } else { section.clone() };
+        assert_eq!(without_objects(&xml), without_objects(&with_images));
+        let mut images = archive_of(&doc);
+        assert_eq!(part("Contents/header.xml").into_bytes(), images.read_part("Contents/header.xml").unwrap());
+    }
+}
+
+#[test]
+fn an_export_with_images_puts_them_back() {
+    let (section, doc) = with_pictures();
+    let (main, assets) = export(&doc, false, true);
+    let mut parts = archive_of(&import(&format!("{main}\n\n{assets}")));
+    assert_eq!(String::from_utf8(parts.read_part(SECTION).unwrap()).unwrap(), section);
+    let mut source = archive_of(&doc);
+    let sorted = |mut names: Vec<String>| { names.sort(); names };
+    let names = sorted(source.entry_names());
+    assert_eq!(sorted(parts.entry_names()), names);
+    for name in names {
+        assert!(parts.read_part(&name).unwrap() == source.read_part(&name).unwrap(), "{name}");
+    }
+}
+
+#[test]
+fn text_only_files_from_before_still_import() {
+    let (_, doc) = with_pictures();
+    let (main, _) = export(&doc, true, false);
+    let xml = restore(main.split("<!-- hwp-transpiler: assets -->").next().unwrap());
     assert_in(&xml, "<hp:t>30</hp:t>");
     assert_in(&xml, "제목</hp:t>");
-    assert!(!xml.contains("<hp:fieldBegin "));
+    assert!(!xml.contains("binaryItemIDRef"));
+}
+
+/// A paragraph of runs, each a character shape and what is in it.
+fn runs(runs: &[(u32, &str)]) -> String {
+    let all: String = runs
+        .iter()
+        .map(|(shape, inside)| format!(r#"<hp:run charPrIDRef="{shape}">{inside}</hp:run>"#))
+        .collect();
+    p("", "@@").replace(r#"<hp:run charPrIDRef="0">@@</hp:run>"#, &all)
+}
+
+/// The runs of the paragraph after the first one, which has the section's.
+fn second_paragraph(xml: &str) -> &str {
+    let from = xml.match_indices("<hp:p ").nth(1).unwrap().0;
+    &xml[from + xml[from..].find("<hp:run ").unwrap()..xml.rfind("</hs:sec>").unwrap()]
+}
+
+const HIDE: &str = r#"<hp:ctrl><hp:pageHiding hideHeader="0" hidePageNum="1"/></hp:ctrl>"#;
+
+#[test]
+fn runs_without_text_keep_their_shape() {
+    let picture = picture("");
+    for body in [
+        // The last one gives an empty line its height.
+        runs(&[(1, HIDE), (2, "")]),
+        runs(&[(1, HIDE), (2, HIDE), (1, HIDE), (3, &picture)]),
+        runs(&[(1, &picture), (2, "")]),
+        runs(&[(1, &format!("{picture}{picture}")), (2, "")]),
+        runs(&[(1, "<hp:t>가나</hp:t>"), (2, HIDE), (1, "<hp:t>다</hp:t>"), (3, "")]),
+    ] {
+        let (_, doc) = document(&body);
+        assert_eq!(second_paragraph(&rebuilt(&doc, same)), second_paragraph(&format!("<hp:p {body}</hs:sec>")));
+        // In a table cell as well.
+        let (_, doc) = document(&p("", &table(&body)));
+        assert_in(&rebuilt(&doc, same), &body[body.find("<hp:run ").unwrap()..]);
+    }
+}
+
+#[test]
+fn the_end_of_a_paragraph_stays_its_end() {
+    let (_, doc) = document(&runs(&[(1, "<hp:t>짧다</hp:t>"), (2, "")]));
+    let expected = |text: &str| {
+        format!(r#"<hp:run charPrIDRef="1"><hp:t>{text}</hp:t></hp:run><hp:run charPrIDRef="2"></hp:run>"#)
+    };
+    assert_in(&rebuilt(&doc, same), &expected("짧다"));
+    assert_in(&rebuilt(&doc, |md| md.replace("짧다", "훨씬 더 길다")), &expected("훨씬 더 길다"));
+}
+
+#[test]
+fn tabs_highlights_and_blanks_stay_in_the_text() {
+    let tab = r#"<hp:tab width="28765" leader="3" type="2"/>"#;
+    let text = format!(
+        concat!(
+            r##"<hp:t>목차{}1<hp:tab width="4000" leader="0" type="1"/>"##,
+            r##"<hp:markpenBegin color="#FFFF00"/>강조<hp:markpenEnd/> 끝<hp:fwSpace/></hp:t>"##,
+        ),
+        tab,
+    );
+    let (_, doc) = document(&[p("", &text), p("", "<hp:t>\u{3000}</hp:t>")].concat());
+    let xml = rebuilt(&doc, same);
+    assert_in(&xml, &text);
+    assert_in(&xml, "<hp:t>\u{3000}</hp:t>");
+    // Moved by an edit, the tab is a plain one, and there is still one.
+    // Marks stay on their offsets, as character shapes do.
+    let edited = rebuilt(&doc, |md| md.replace("목차", "새 목차"));
+    assert_in(&edited, r#"<hp:t>새 목차<hp:tab width="4000" leader="0" type="1"/><hp:markpenBegin"#);
+    assert_eq!(edited.matches("<hp:tab ").count(), 2);
+    assert_eq!(edited.matches("<hp:markpen").count(), 2);
+}
+
+#[test]
+fn cells_keep_an_open_height_and_their_name() {
+    let table = table(&p("", "<hp:t>값</hp:t>"))
+        .replace(r#"<hp:tc name="""#, r#"<hp:tc name="칸이름""#)
+        .replace(r#"<hp:cellSz width="30000" height="2000"/>"#, r#"<hp:cellSz width="30000" height="0"/>"#)
+        .replace(r#"textWrap="TOP_AND_BOTTOM" pageBreak"#, r#"textWrap="TOP_AND_BOTTOM" lock="1" pageBreak"#);
+    let (_, doc) = document(&p("", &table));
+    let xml = rebuilt(&doc, same);
+    assert_in(&xml, r#"<hp:tc name="칸이름""#);
+    assert_in(&xml, r#"<hp:cellSz width="30000" height="0"/>"#);
+    assert_in(&xml, r#" lock="1""#);
 }
 
 #[test]

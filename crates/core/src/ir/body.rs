@@ -131,6 +131,11 @@ pub struct InlineXml {
     /// past the text means its end.
     pub at: u32,
     pub xml: String,
+    /// Character shape of the run it stands in. Tells apart the runs
+    /// meeting at `at`: an element takes no room in the text, so there
+    /// can be several. `None` for the one the text there has.
+    #[serde(default)]
+    pub char_shape: Option<u32>,
 }
 
 /// PARA_CHAR_SHAPE (tag 0x0044) entry. Each paragraph has N runs; each run
@@ -236,6 +241,9 @@ pub struct TableControl {
     /// Cell sizes are locked (`<hp:tbl noAdjust="1">`).
     #[serde(default)]
     pub no_adjust: bool,
+    /// Protected from being moved or resized (HWPX `lock`).
+    #[serde(default)]
+    pub locked: bool,
     /// Children of `<hp:tbl>` without a typed form (caption, zones,
     /// label sheet), verbatim: those before `<hp:inMargin>`, those
     /// between it and the rows, those after the rows.
@@ -313,6 +321,9 @@ pub struct TableCell {
     /// Stored explicitly because hwplib's writer always emits it.
     pub text_width_hwpu: u32,
     pub paragraphs: Vec<Paragraph>,
+    /// Field name programs fill the cell in by (HWPX `name`).
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

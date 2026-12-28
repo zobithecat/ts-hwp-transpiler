@@ -29,7 +29,9 @@
 //! without it (HWP5 sources) becomes a paragraph. `LATEX`, a rendering
 //! of the `SCRIPT` lines that hold the equation itself, is ignored.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 
 use hwp_transpiler_core::ir::{
     CharShapeRun, Control, ControlKind, EquationControl, InlineXml, IrDocument, IrError,
@@ -40,6 +42,7 @@ use crate::asset_pipeline::decode_data_uri_to_binary_entry;
 use crate::inline_objects::{decode_shell, parse_layout_attr};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flate2::read::DeflateDecoder;
 
 /// Decode the `data:application/octet-stream;base64,…` URI emitted
 /// alongside `SECTION_BYTES` records. Returns `None` for any non-
@@ -52,10 +55,17 @@ fn decode_octet_stream_data_uri(uri: &str) -> Option<Vec<u8>> {
         .split_once(';')
         .map(|(m, e)| (m.trim(), e.trim()))
         .unwrap_or((header.trim(), ""));
-    if encoding != "base64" {
-        return None;
+    match encoding {
+        "base64" => STANDARD.decode(payload).ok(),
+        "deflate;base64" => {
+            let mut out = Vec::new();
+            DeflateDecoder::new(STANDARD.decode(payload).ok()?.as_slice())
+                .read_to_end(&mut out)
+                .ok()?;
+            Some(out)
+        }
+        _ => None,
     }
-    STANDARD.decode(payload).ok()
 }
 
 /// Returns true when `src` is recognisably the LLM-mode export
@@ -380,6 +390,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             builder.cell_spacing = attrs.get_int("cell_spacing").unwrap_or(0) as i16;
             builder.attribute = attrs.get_int("attr").unwrap_or(0) as u32;
             builder.no_adjust = attrs.get_int("no_adjust").unwrap_or(0) != 0;
+            builder.locked = attrs.get_int("lock").unwrap_or(0) != 0;
             builder.xml = attrs.0.get("xml").cloned().unwrap_or_default();
             if let Some(v) = attrs.0.get("layout") {
                 builder.layout = parse_layout_attr(v);
@@ -410,11 +421,12 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                     char_shape_id: char_shape,
                     line_segments,
                     extras,
+                    runs,
                     ..
                 } = std::mem::replace(&mut state, State::Idle)
                 {
                     builder.anchor =
-                        Some(Anchor { para_shape, char_shape, line_segments, extras });
+                        Some(Anchor { para_shape, char_shape, runs, line_segments, extras });
                 }
                 flush_state(&mut state, &mut current);
                 state = State::InTable(vec![builder]);
@@ -469,10 +481,11 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                     char_shape_id: char_shape,
                     line_segments,
                     extras,
+                    runs,
                     ..
                 } = std::mem::replace(&mut state, State::Idle)
                 {
-                    fig_anchor = Some(Anchor { para_shape, char_shape, line_segments, extras });
+                    fig_anchor = Some(Anchor { para_shape, char_shape, runs, line_segments, extras });
                 }
             }
             if !matches!(state, State::InTable(_)) {
@@ -535,6 +548,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                         row, col, row_span, col_span, border_fill_id,
                         width_hwpu, height_hwpu, text_width_hwpu,
                         property, padding_hwpu,
+                        name: attrs.0.get("name").cloned(),
                     });
                 }
             }
@@ -564,9 +578,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                         std::mem::take(line_segments)
                     };
                     let mut p = make_paragraph(level, body, ps, cs, segs);
-                    if !runs.is_empty() {
-                        p.char_shape_runs = std::mem::take(runs);
-                    }
+                    set_runs(&mut p, std::mem::take(runs));
                     std::mem::take(extras).apply(&mut p);
                     current.paragraphs.push(p);
                     state = State::Idle;
@@ -584,9 +596,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                             .last_mut()
                             .and_then(|c| c.paragraphs.last_mut())
                         {
-                            if !record.runs.is_empty() {
-                                p.char_shape_runs = record.runs;
-                            }
+                            set_runs(p, record.runs);
                             record.extras.apply(p);
                         }
                     }
@@ -596,9 +606,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                     // — treat as a body paragraph so prose isn't
                     // dropped on the floor.
                     let mut p = make_paragraph(0, text, record.para_shape, record.char_shape, record.line_segments);
-                    if !record.runs.is_empty() {
-                        p.char_shape_runs = record.runs;
-                    }
+                    set_runs(&mut p, record.runs);
                     record.extras.apply(&mut p);
                     current.paragraphs.push(p);
                 }
@@ -724,7 +732,34 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
         }
     }
 
+    blank_missing_images(&mut doc);
     Ok(doc)
+}
+
+/// Without their images (`assets=none`) the pictures of a replayed
+/// section become empty frames. Rebuilt sections get them when they
+/// are written.
+fn blank_missing_images(doc: &mut IrDocument) {
+    let stems: HashSet<String> = doc
+        .bin_data
+        .iter()
+        .map(|e| e.id.split_once('.').map_or(e.id.as_str(), |(stem, _)| stem).to_string())
+        .collect();
+    let blank = |bytes: &mut Vec<u8>| {
+        let Ok(xml) = std::str::from_utf8(bytes) else { return };
+        let known = |id: &str| stems.contains(id);
+        if let Cow::Owned(out) = crate::hwpx::blank::blank_missing_images(xml, &known) {
+            *bytes = out.into_bytes();
+        }
+    };
+    for bytes in doc.sections.iter_mut().filter_map(|s| s.stream_bytes.as_mut()) {
+        if crate::hwpx::writer::looks_like_xml(bytes) {
+            blank(bytes);
+        }
+    }
+    if let Some(bytes) = doc.unknown_streams.get_mut("Contents/header.xml") {
+        blank(bytes);
+    }
 }
 
 /// Pre-order (document order) walk collecting every table, nested
@@ -1042,9 +1077,10 @@ struct Extras {
 impl Extras {
     fn parse(attrs: &AttrMap, styled: bool) -> Self {
         let part = |piece: &str| {
-            let (at, key) = piece.split_once(':')?;
-            let at = if at == "$" { u32::MAX } else { at.parse().ok()? };
-            Some(InlineXml { at, xml: key.to_string() })
+            let mut fields = piece.split(':');
+            let at = parse_offset(fields.next()?)?;
+            let xml = fields.next()?.to_string();
+            Some(InlineXml { at, xml, char_shape: fields.next().and_then(|s| s.parse().ok()) })
         };
         Self {
             page: attrs.get_int("page_break").unwrap_or(0) != 0,
@@ -1077,18 +1113,21 @@ impl Extras {
 struct Anchor {
     para_shape: u32,
     char_shape: u32,
+    /// Empty when `char_shape` covers it.
+    runs: Vec<CharShapeRun>,
     line_segments: Vec<LineSegment>,
     extras: Extras,
 }
 
 impl Anchor {
     /// In a cell the table's or picture's own record tells:
-    /// `anchor=ps:cs`, `lineseg=` and the extras.
+    /// `anchor=ps:cs`, `runs=`, `lineseg=` and the extras.
     fn parse(attrs: &AttrMap, styled: bool) -> Option<Self> {
         let (ps, cs) = attrs.0.get("anchor")?.split_once(':')?;
         Some(Self {
             para_shape: ps.trim().parse().ok()?,
             char_shape: cs.trim().parse().ok()?,
+            runs: attrs.0.get("runs").map(|v| parse_runs(v)).unwrap_or_default(),
             line_segments: attrs
                 .0
                 .get("lineseg")
@@ -1103,6 +1142,7 @@ impl Anchor {
         if self.char_shape != 0 {
             para.char_shape_runs.push(CharShapeRun { start: 0, char_shape_id: self.char_shape });
         }
+        set_runs(para, self.runs);
         para.line_segments = self.line_segments;
         self.extras.apply(para);
     }
@@ -1184,8 +1224,9 @@ struct LlmTableBuilder {
     shell: Option<Vec<String>>,
     /// Set when this collects a picture's caption.
     caption: bool,
-    /// `no_adjust=1` and `xml=` of a TABLE.
+    /// `no_adjust=1`, `lock=1` and `xml=` of a TABLE.
     no_adjust: bool,
+    locked: bool,
     xml: String,
 }
 
@@ -1208,6 +1249,7 @@ struct PendingCell {
     text_width_hwpu: u32,
     property: u32,
     padding_hwpu: [u16; 4],
+    name: Option<String>,
 }
 
 impl LlmTableBuilder {
@@ -1263,6 +1305,7 @@ impl LlmTableBuilder {
             text_width_hwpu: p.text_width_hwpu,
             property: p.property,
             padding_hwpu: p.padding_hwpu,
+            name: p.name,
             paragraphs: vec![para],
             ..TableCell::default()
         });
@@ -1312,6 +1355,7 @@ impl LlmTableBuilder {
             text_width_hwpu: p.text_width_hwpu,
             property: p.property,
             padding_hwpu: p.padding_hwpu,
+            name: p.name,
             paragraphs: vec![para],
             ..TableCell::default()
         });
@@ -1323,7 +1367,15 @@ impl LlmTableBuilder {
         // Distribute the default A4 text-region width evenly across
         // columns so HWPX viewers don't collapse 0-width cells.
         // Heights default to a single text-row.
+        // A placed table comes from a document: a height it doesn't
+        // give is 0 there, which leaves it to the text.
+        let unset: Vec<bool> = self.cells.iter().map(|c| c.height_hwpu == 0).collect();
         super::cell_sizes::apply_defaults(&mut self.cells, self.cols);
+        if self.layout.is_some() {
+            for (cell, _) in self.cells.iter_mut().zip(unset).filter(|(_, unset)| *unset) {
+                cell.height_hwpu = 0;
+            }
+        }
         let row_cell_counts = vec![self.cols; self.rows as usize];
         TableControl {
             rows: self.rows,
@@ -1336,6 +1388,7 @@ impl LlmTableBuilder {
             attribute: self.attribute,
             layout: self.layout,
             no_adjust: self.no_adjust,
+            locked: self.locked,
             extra_xml: [self.xml, String::new(), String::new()],
             ..TableControl::default()
         }
@@ -1351,7 +1404,7 @@ fn flush_state(state: &mut State, section: &mut Section) {
             char_shape_id,
             line_segments,
             extras,
-            ..
+            runs,
         } => {
             // PARAGRAPH record with no TEXT line — a deliberately
             // empty paragraph. Each is a real blank line in the
@@ -1365,6 +1418,7 @@ fn flush_state(state: &mut State, section: &mut Section) {
                 char_shape_id,
                 line_segments,
             );
+            set_runs(&mut p, runs);
             extras.apply(&mut p);
             section.paragraphs.push(p);
         }
@@ -1618,6 +1672,17 @@ fn unescape_text(s: &str) -> String {
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
             Some('s') => out.push(' '),
+            Some('u') if chars.as_str().starts_with('{') => {
+                let code = chars.as_str()[1..].split('}').next().unwrap_or("");
+                match u32::from_str_radix(code, 16).ok().and_then(char::from_u32) {
+                    Some(c) => {
+                        out.push(c);
+                        chars = chars.as_str()[code.len() + 1..].chars();
+                        chars.next();
+                    }
+                    None => out.push_str("\\u"),
+                }
+            }
             Some('\\') => out.push('\\'),
             Some(other) => {
                 out.push('\\');
@@ -1660,17 +1725,34 @@ fn parse_text_line(line: &str, styled: bool) -> Option<TextRecord<'_>> {
     })
 }
 
-/// Decode `runs=0:33|5:7` (UTF-16 offset : charShape id). Malformed
+/// A UTF-16 offset into the text, or `$` for its end.
+fn parse_offset(v: &str) -> Option<u32> {
+    if v == "$" { Some(u32::MAX) } else { v.trim().parse().ok() }
+}
+
+/// Give the paragraph the runs its record names, if any.
+fn set_runs(para: &mut Paragraph, runs: Vec<CharShapeRun>) {
+    if runs.is_empty() {
+        return;
+    }
+    let end = para.text.encode_utf16().count() as u32;
+    para.char_shape_runs = runs;
+    for r in &mut para.char_shape_runs {
+        r.start = r.start.min(end);
+    }
+}
+
+/// Decode `runs=0:33|5:7|$:9` (UTF-16 offset : charShape id). Malformed
 /// entries are skipped; starts are kept ascending.
 fn parse_runs(v: &str) -> Vec<CharShapeRun> {
     let mut runs: Vec<CharShapeRun> = Vec::new();
     for part in v.split('|') {
         let Some((at, id)) = part.split_once(':') else { continue };
-        let (Ok(start), Ok(char_shape_id)) = (at.trim().parse::<u32>(), id.trim().parse::<u32>())
+        let (Some(start), Ok(char_shape_id)) = (parse_offset(at), id.trim().parse::<u32>())
         else {
             continue;
         };
-        if runs.last().is_some_and(|r| r.start >= start) {
+        if runs.last().is_some_and(|r| r.start > start) {
             continue;
         }
         runs.push(CharShapeRun { start, char_shape_id });

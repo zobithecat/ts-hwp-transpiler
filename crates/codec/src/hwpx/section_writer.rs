@@ -254,7 +254,8 @@ pub fn write_section_xml(
     }
 
     out.push_str("</hs:sec>");
-    Ok(out.into_bytes())
+    let known = |id: &str| bin_lookup.values().any(|stem| stem == id);
+    Ok(super::blank::blank_missing_images(&out, &known).into_owned().into_bytes())
 }
 
 /// Build the section prolog (`<hp:secPr>` + column definition) for a
@@ -511,7 +512,11 @@ fn written_units(para: &Paragraph, lead: Option<&str>) -> u32 {
             c => c.len_utf16(),
         })
         .sum();
-    (8 * (lead + inline_content(para).len()) + text) as u32
+    let elements = inline_content(para)
+        .iter()
+        .filter(|(item, ..)| !matches!(item, Inline::Xml(xml) if stands_in_text(xml)))
+        .count();
+    (8 * (lead + elements) + text) as u32
 }
 
 /// A paragraph list as it stands in a `<hp:subList>`.
@@ -583,18 +588,36 @@ enum Inline<'a> {
     Xml(&'a str),
 }
 
-/// What stands in the paragraph's text and where (UTF-16 offset), in
-/// text order. XML kept at an object's offset goes before the object:
+/// A tab as written when nothing says how far it reaches.
+pub(crate) const PLAIN_TAB: &str = r#"<hp:tab width="4000" leader="0" type="1"/>"#;
+
+/// Whether this element goes inside `<hp:t>`, next to the characters.
+/// None of these counts as one.
+pub(crate) fn stands_in_text(xml: &str) -> bool {
+    ["tab", "markpenBegin", "markpenEnd", "titleMark", "insertBegin", "insertEnd", "deleteBegin", "deleteEnd"]
+        .iter()
+        .any(|name| {
+            xml.strip_prefix("<hp:")
+                .and_then(|x| x.strip_prefix(name))
+                .is_some_and(|x| x.starts_with([' ', '/']))
+        })
+}
+
+/// What stands in the paragraph's text, where (UTF-16 offset) and in
+/// which character shape if that is known, in text order. XML kept at an object's offset goes before the object:
 /// what follows it is one further, past its mark.
-fn inline_content(para: &Paragraph) -> Vec<(Inline<'_>, u32)> {
-    let mut all: Vec<_> =
-        para.inline_xml.iter().map(|x| (Inline::Xml(x.xml.as_str()), x.at)).collect();
+fn inline_content(para: &Paragraph) -> Vec<(Inline<'_>, u32, Option<u32>)> {
+    let mut all: Vec<_> = para
+        .inline_xml
+        .iter()
+        .map(|x| (Inline::Xml(x.xml.as_str()), x.at, x.char_shape))
+        .collect();
     all.extend(
         crate::inline_objects::offsets(para)
             .into_iter()
-            .map(|(i, at)| (Inline::Object(&para.controls[i].kind), at)),
+            .map(|(i, at)| (Inline::Object(&para.controls[i].kind), at, None)),
     );
-    all.sort_by_key(|(_, at)| *at);
+    all.sort_by_key(|(_, at, _)| *at);
     all
 }
 
@@ -626,10 +649,16 @@ fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: 
             .unwrap_or(total);
         let is_last = i + 1 == para.char_shape_runs.len();
         // Objects anchored in this run; the last one takes what's left.
+        // Where runs meet, an element goes to the one of its shape.
         let upto = if is_last {
             inline.len()
         } else {
-            placed + inline[placed..].iter().take_while(|(_, o)| *o < end).count()
+            placed + inline[placed..]
+                .iter()
+                .take_while(|(_, o, shape)| {
+                    *o < end || (*o).min(total) == end && *shape == Some(run.char_shape_id)
+                })
+                .count()
         };
         emit_run_with_range(
             out,
@@ -649,7 +678,7 @@ fn emit_run_with_range(
     out: &mut String,
     char_shape_id: u32,
     range: (u32, u32, &[u16]),
-    inline: &[(Inline<'_>, u32)],
+    inline: &[(Inline<'_>, u32, Option<u32>)],
     bin_lookup: &BinLookup,
 ) {
     out.push_str(&format!(r#"<hp:run charPrIDRef="{char_shape_id}">"#));
@@ -671,7 +700,7 @@ fn emit_run_with_range(
         }
     };
     let mut from = start;
-    for (item, at) in inline {
+    for (item, at, _) in inline {
         // Past the end means at the end.
         let at = (*at).min(end.max(start));
         emit_text(slice(from, at), out);
@@ -683,6 +712,14 @@ fn emit_run_with_range(
             Inline::Object(ControlKind::Picture(p)) => emit_picture(p, out, bin_lookup),
             // Shapes HWP5 has and the IR doesn't type: a known gap.
             Inline::Object(ControlKind::Unknown { .. }) => {}
+            // The tab it describes; gone if the text was edited.
+            Inline::Xml(xml) if xml.starts_with("<hp:tab ") => {
+                if from < end && full_utf16.get(from as usize) == Some(&(b'\t' as u16)) {
+                    push_text(xml, out);
+                    from += 1;
+                }
+            }
+            Inline::Xml(xml) if stands_in_text(xml) => push_text(xml, out),
             Inline::Xml(xml) => push_with_images(xml, bin_lookup, out),
         }
     }
@@ -718,7 +755,7 @@ fn push_with_images(xml: &str, bin_lookup: &BinLookup, out: &mut String) {
 /// Hancom drops them, and a literal tab character in the text is not
 /// a tab stop either.
 fn emit_text_with_linebreaks(text: &str, out: &mut String) {
-    out.push_str("<hp:t>");
+    let mut xml = String::with_capacity(text.len());
     // U+00A0 / U+2003 are how the HWP5 reader spells the non-breaking
     // and fixed-width blanks (0x1E / 0x1F). Hancom writes them as
     // elements; as plain characters they stretch with justification
@@ -728,17 +765,30 @@ fn emit_text_with_linebreaks(text: &str, out: &mut String) {
         .char_indices()
         .find(|(_, c)| matches!(c, '\n' | '\t' | '\u{00A0}' | '\u{2003}'))
     {
-        out.push_str(&escape_xml(&rest[..i]));
-        out.push_str(match c {
+        xml.push_str(&escape_xml(&rest[..i]));
+        xml.push_str(match c {
             '\n' => "<hp:lineBreak/>",
             '\u{00A0}' => "<hp:nbSpace/>",
             '\u{2003}' => "<hp:fwSpace/>",
-            _ => r#"<hp:tab width="4000" leader="0" type="1"/>"#,
+            _ => PLAIN_TAB,
         });
         rest = &rest[i + c.len_utf8()..];
     }
-    out.push_str(&escape_xml(rest));
-    out.push_str("</hp:t>");
+    xml.push_str(&escape_xml(rest));
+    push_text(&xml, out);
+}
+
+/// Add to the run's text, in the `<hp:t>` before if that is the last
+/// thing in the run.
+fn push_text(xml: &str, out: &mut String) {
+    const CLOSE: &str = "</hp:t>";
+    if out.ends_with(CLOSE) {
+        out.truncate(out.len() - CLOSE.len());
+    } else {
+        out.push_str("<hp:t>");
+    }
+    out.push_str(xml);
+    out.push_str(CLOSE);
 }
 
 fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
@@ -756,12 +806,13 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
     out.push_str(&format!(
         concat!(
             r#"<hp:tbl id="0" zOrder="{z}" numberingType="TABLE" "#,
-            r#"textWrap="{wrap}" textFlow="{flow}" lock="0" "#,
+            r#"textWrap="{wrap}" textFlow="{flow}" lock="{lock}" "#,
             r#"dropcapstyle="None" pageBreak="{brk}" repeatHeader="{rep}" "#,
             r#"rowCnt="{rows}" colCnt="{cols}" cellSpacing="{spacing}" "#,
             r#"borderFillIDRef="{border}" noAdjust="{fixed}">"#,
         ),
         fixed = t.no_adjust as u8,
+        lock = t.locked as u8,
         z = l.map_or(0, |l| l.z_order),
         wrap = pick(21, 7, &["SQUARE", "TOP_AND_BOTTOM", "BEHIND_TEXT", "IN_FRONT_OF_TEXT"], "TOP_AND_BOTTOM"),
         flow = pick(24, 3, &["BOTH_SIDES", "LEFT_ONLY", "RIGHT_ONLY", "LARGEST_ONLY"], "BOTH_SIDES"),
@@ -866,7 +917,7 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
 fn emit_cell(cell: &TableCell, out: &mut String, bin_lookup: &BinLookup, hwp5_source: bool) {
     out.push_str(&format!(
         concat!(
-            r#"<hp:tc name="" header="{header}" hasMargin="{margin}" protect="0" "#,
+            r#"<hp:tc name="{name}" header="{header}" hasMargin="{margin}" protect="0" "#,
             r#"editable="0" dirty="0" borderFillIDRef="{border}">"#,
         ),
         // `property` is the HWP5 list-header attribute: bits 5-6
@@ -878,6 +929,7 @@ fn emit_cell(cell: &TableCell, out: &mut String, bin_lookup: &BinLookup, hwp5_so
         // `repeatHeader` reprints at the top of each page it spans.
         header = if hwp5_source { (cell.property >> 18) & 1 } else { 0 },
         margin = if hwp5_source { (cell.property >> 16) & 1 } else { 0 },
+        name = escape_xml(cell.name.as_deref().unwrap_or_default()),
         border = cell.border_fill_id,
     ));
     let vert_align = match (hwp5_source, (cell.property >> 5) & 3) {
