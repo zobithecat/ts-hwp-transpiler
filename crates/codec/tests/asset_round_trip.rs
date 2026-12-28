@@ -39,6 +39,7 @@ fn doc_with_one_picture() -> IrDocument {
             // 40 px @ 72 dpi ≈ 14 mm — round-tripped via mm.
             width_hwpu: ((40.0_f64) * 7200.0 / 72.0).round() as u32,
             height_hwpu: ((20.0_f64) * 7200.0 / 72.0).round() as u32,
+            ..Default::default()
         }),
         caption_text: None,
     });

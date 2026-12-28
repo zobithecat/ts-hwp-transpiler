@@ -50,6 +50,7 @@ pub fn assets_block_is_empty(doc: &IrDocument) -> bool {
             .any(|s| s.stream_bytes.as_ref().map(|b| !b.is_empty()).unwrap_or(false))
         && !doc.unknown_streams.iter().any(|(_, b)| !b.is_empty())
         && !doc_info_has_content(&doc.doc_info)
+        && crate::xml_parts::collect(&doc.sections).is_empty()
 }
 
 pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
@@ -68,7 +69,13 @@ pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
         .iter()
         .any(|(_, b)| !b.is_empty());
     let has_doc_info = doc_info_has_content(&doc.doc_info);
-    if encoded.is_empty() && !has_section_bytes && !has_unknown_streams && !has_doc_info {
+    let xml_parts = crate::xml_parts::collect(&doc.sections);
+    if encoded.is_empty()
+        && !has_section_bytes
+        && !has_unknown_streams
+        && !has_doc_info
+        && xml_parts.is_empty()
+    {
         return String::new();
     }
     let mut out = String::new();
@@ -121,6 +128,16 @@ pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
             ));
             out.push_str("DATA: data:application/octet-stream;base64,");
             out.push_str(&STANDARD.encode(bytes));
+            out.push_str("\n\n");
+        }
+    }
+    // The XML behind the body's `xml=` and `ctrls=` keys, as one JSON
+    // object from key to fragment.
+    if !xml_parts.is_empty() {
+        if let Ok(json) = serde_json::to_vec(&xml_parts) {
+            out.push_str(&format!("XML_PARTS[count={}]\n", xml_parts.len()));
+            out.push_str("DATA: data:application/octet-stream;base64,");
+            out.push_str(&STANDARD.encode(json));
             out.push_str("\n\n");
         }
     }

@@ -17,11 +17,10 @@
 //!     `<hp:cellAddr>` + `<hp:cellSpan>` + `<hp:cellSz>` +
 //!     `<hp:subList>` → `TableControl` + `TableCell`
 //!
-//! Out of scope (surfaced as no-ops, keep data flowing):
-//!   * Character / paragraph styles (`charPrIDRef`, `paraPrIDRef`)
-//!   * Shapes without text, field and note controls
-//!   * Line-segment arrays, headers/footers, footnotes
-//!   * Tracked-change markers
+//! Kept as XML, untyped (`Paragraph::inline_xml`): fields, automatic
+//! numbers, notes, headers and footers, shapes without text.
+//!
+//! Out of scope: line-segment arrays, tracked-change markers.
 //!
 //! These can be added incrementally without reshaping the parser —
 //! just intercept the relevant `<hp:xxx>` Start event and decode.
@@ -29,7 +28,7 @@
 use std::io::BufRead;
 
 use hwp_transpiler_core::ir::{
-    body::ObjectLayout, CharShapeRun, Control, ControlKind, EquationControl, IrError, Paragraph,
+    body::ObjectLayout, CharShapeRun, Control, ControlKind, EquationControl, InlineXml, IrError, Paragraph,
     PictureControl, Section, SectionProperties, TableCell, TableControl, TextBoxControl,
 };
 use quick_xml::events::{BytesEnd, BytesStart, Event};
@@ -234,9 +233,10 @@ fn parse_run<R: BufRead>(
                 }
                 "pic" => {
                     let picture = parse_picture(reader, &e)?;
+                    para.text.push(crate::inline_objects::MARK);
                     para.controls.push(Control {
+                        caption_text: crate::inline_objects::caption_text(&picture.caption),
                         kind: ControlKind::Picture(picture),
-                        caption_text: None,
                     });
                 }
                 // Like a table, these two leave a mark in the text
@@ -251,10 +251,13 @@ fn parse_run<R: BufRead>(
                 }
                 "rect" | "ellipse" | "arc" | "polygon" | "curve" | "line" | "connectLine"
                 | "container" => {
-                    if let Some(text_box) = parse_text_box(reader, &e)? {
+                    let (shell, bodies) = parse_shell(reader, &e)?;
+                    if bodies.is_empty() {
+                        push_xml(para, shell.concat());
+                    } else {
                         para.text.push(crate::inline_objects::MARK);
                         para.controls.push(Control {
-                            kind: ControlKind::TextBox(text_box),
+                            kind: ControlKind::TextBox(TextBoxControl { shell, bodies }),
                             caption_text: None,
                         });
                     }
@@ -266,17 +269,26 @@ fn parse_run<R: BufRead>(
                     }
                 }
                 "ctrl" => {
-                    if let Some(columns) = parse_ctrl(reader)? {
-                        para.controls.push(super::columns::control(columns));
+                    let xml = element_xml(reader, &e)?;
+                    match columns_in(&xml)? {
+                        Some(columns) => para.controls.push(super::columns::control(columns)),
+                        None => push_xml(para, xml),
                     }
                 }
-                _ => skip_until_close(reader, e.name().as_ref())?,
-            },
-            Event::Empty(e) => {
-                if local_name(&e) == "lineBreak" {
-                    para.text.push('\n');
+                _ => {
+                    let xml = element_xml(reader, &e)?;
+                    push_xml(para, xml);
                 }
-            }
+            },
+            Event::Empty(e) => match local_name(&e) {
+                "lineBreak" => para.text.push('\n'),
+                "t" | "ctrl" | "secPr" => {}
+                _ => {
+                    let mut xml = Writer::new(Vec::new());
+                    write_xml(&mut xml, Event::Empty(e))?;
+                    push_xml(para, take_xml(&mut xml)?);
+                }
+            },
             Event::Eof => {
                 return Err(IrError::Invalid(
                     "unexpected EOF inside <hp:run>".into(),
@@ -289,26 +301,58 @@ fn parse_run<R: BufRead>(
     Ok(())
 }
 
-/// Read an `<hp:ctrl>` up to its close, returning the column definition
-/// in it, if that is what it holds.
-fn parse_ctrl<R: BufRead>(reader: &mut Reader<R>) -> Result<Option<Vec<u8>>, IrError> {
-    let mut columns: Option<super::columns::ColPr> = None;
+/// Keep an element without a typed form at the current end of the text.
+fn push_xml(para: &mut Paragraph, xml: String) {
+    let at = utf16_len(&para.text);
+    para.inline_xml.push(InlineXml { at, xml });
+}
+
+fn write_xml(w: &mut Writer<Vec<u8>>, e: Event) -> Result<(), IrError> {
+    w.write_event(e).map_err(|e| IrError::Invalid(format!("hwpx xml (copy): {e}")))
+}
+
+fn take_xml(w: &mut Writer<Vec<u8>>) -> Result<String, IrError> {
+    String::from_utf8(std::mem::take(w.get_mut()))
+        .map_err(|e| IrError::Invalid(format!("hwpx xml (copy): {e}")))
+}
+
+/// The element `start` opens, up to and with its close, as written.
+fn element_xml<R: BufRead>(
+    reader: &mut Reader<R>,
+    start: &BytesStart,
+) -> Result<String, IrError> {
+    let mut xml = Writer::new(Vec::new());
+    write_xml(&mut xml, Event::Start(start.borrow()))?;
     let mut depth = 1;
     let mut buf = Vec::new();
     while depth > 0 {
-        match reader.read_event_into(&mut buf).map_err(|e| xml_err("ctrl", e))? {
-            Event::Start(e) => {
-                depth += 1;
-                read_columns(&e, &mut columns);
-            }
-            Event::Empty(e) => read_columns(&e, &mut columns),
+        let event = reader.read_event_into(&mut buf).map_err(|e| xml_err("copy", e))?;
+        match &event {
+            Event::Start(_) => depth += 1,
             Event::End(_) => depth -= 1,
             Event::Eof => {
-                return Err(IrError::Invalid("unexpected EOF inside <hp:ctrl>".into()));
+                return Err(IrError::Invalid("unexpected EOF inside an element".into()));
             }
             _ => {}
         }
+        write_xml(&mut xml, event)?;
         buf.clear();
+    }
+    take_xml(&mut xml)
+}
+
+/// The column definition in an `<hp:ctrl>`, if that is what it holds.
+fn columns_in(ctrl: &str) -> Result<Option<Vec<u8>>, IrError> {
+    let mut columns: Option<super::columns::ColPr> = None;
+    if ctrl.contains("colPr") {
+        let mut reader = Reader::from_str(ctrl);
+        loop {
+            match reader.read_event().map_err(|e| xml_err("ctrl", e))? {
+                Event::Start(e) | Event::Empty(e) => read_columns(&e, &mut columns),
+                Event::Eof => break,
+                _ => {}
+            }
+        }
     }
     Ok(columns.map(|c| c.to_hwp5()))
 }
@@ -431,25 +475,16 @@ fn parse_equation<R: BufRead>(
     Ok(eq)
 }
 
-/// Read a shape element. Its paragraphs (every `<hp:subList>`, so a
-/// caption's too) are parsed; the XML around them is copied as is into
-/// the shell. `None` for a shape with no text in it.
-fn parse_text_box<R: BufRead>(
+/// Read a shape or picture. Its paragraphs (every `<hp:subList>`, so a
+/// caption's too) are parsed; the XML around them is copied as is, one
+/// piece more than there are paragraph lists.
+fn parse_shell<R: BufRead>(
     reader: &mut Reader<R>,
     start: &BytesStart,
-) -> Result<Option<TextBoxControl>, IrError> {
-    let fail = |e: std::io::Error| IrError::Invalid(format!("hwpx xml (shape): {e}"));
-    let mut text_box = TextBoxControl::default();
+) -> Result<(Vec<String>, Vec<Vec<Paragraph>>), IrError> {
+    let (mut shell, mut bodies) = (Vec::new(), Vec::new());
     let mut part = Writer::new(Vec::new());
-    let write = |w: &mut Writer<Vec<u8>>, e: Event| {
-        w.write_event(e).map_err(|e| IrError::Invalid(format!("hwpx xml (shape): {e}")))
-    };
-    let take = |w: &mut Writer<Vec<u8>>| {
-        String::from_utf8(std::mem::take(w.get_mut())).map_err(|e| {
-            fail(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-        })
-    };
-    write(&mut part, Event::Start(start.borrow()))?;
+    write_xml(&mut part, Event::Start(start.borrow()))?;
     let mut depth = 1;
     let mut buf = Vec::new();
     while depth > 0 {
@@ -459,10 +494,10 @@ fn parse_text_box<R: BufRead>(
         match &event {
             Event::Start(e) if local_name(e) == "subList" => {
                 let close = BytesEnd::new(String::from_utf8_lossy(e.name().as_ref()).into_owned());
-                write(&mut part, event.borrow())?;
-                text_box.shell.push(take(&mut part)?);
-                text_box.bodies.push(parse_sub_list(reader)?);
-                write(&mut part, Event::End(close))?;
+                write_xml(&mut part, event.borrow())?;
+                shell.push(take_xml(&mut part)?);
+                bodies.push(parse_sub_list(reader)?);
+                write_xml(&mut part, Event::End(close))?;
                 buf.clear();
                 continue;
             }
@@ -473,86 +508,56 @@ fn parse_text_box<R: BufRead>(
             }
             _ => {}
         }
-        write(&mut part, event)?;
+        write_xml(&mut part, event)?;
         buf.clear();
     }
-    text_box.shell.push(take(&mut part)?);
-    Ok((!text_box.bodies.is_empty()).then_some(text_box))
+    shell.push(take_xml(&mut part)?);
+    Ok((shell, bodies))
 }
 
-/// Parse one `<hp:pic>` element into a `PictureControl`. HWPX pins
-/// the display size on `<hp:curSz width height>` in HWPUNIT and
-/// points at the binary with `<hc:img binaryItemIDRef="image1">`.
-/// We parse `"image1"` as a decimal bin_id so the HTML emitter's
-/// fallback lookup (`image{n}.{ext}`) finds the matching
-/// `BinaryEntry`. Everything else (clip / rendering matrix /
-/// rotation / etc.) is intentionally skipped for this pass.
+/// Parse one `<hp:pic>` element. The whole element stays in the shell,
+/// with the caption's paragraphs taken out.
 fn parse_picture<R: BufRead>(
     reader: &mut Reader<R>,
-    _start: &BytesStart,
+    start: &BytesStart,
 ) -> Result<PictureControl, IrError> {
-    let mut pic = PictureControl::default();
-    let mut buf = Vec::new();
-    loop {
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| xml_err("pic", e))?
-        {
-            Event::End(e) if local_name_bytes(e.name().as_ref()) == "pic" => break,
-            Event::Empty(e) => match local_name(&e) {
-                "curSz" => {
-                    let w = u32_attr(&e, "width").unwrap_or(0);
-                    let h = u32_attr(&e, "height").unwrap_or(0);
-                    // Many real HWPX docs ship `<hp:curSz width="0"
-                    // height="0"/>` and rely on `<hp:orgSz>` for the
-                    // actual render dim. Don't overwrite a non-zero
-                    // value already pulled from `<hp:orgSz>`.
-                    if w > 0 {
-                        pic.width_hwpu = w;
-                    }
-                    if h > 0 {
-                        pic.height_hwpu = h;
-                    }
-                }
-                "orgSz" => {
-                    // Original / intrinsic picture size, set first so
-                    // `<hp:curSz>` only overrides when it carries a
-                    // real value.
-                    if pic.width_hwpu == 0 {
-                        pic.width_hwpu = u32_attr(&e, "width").unwrap_or(0);
-                    }
-                    if pic.height_hwpu == 0 {
-                        pic.height_hwpu = u32_attr(&e, "height").unwrap_or(0);
-                    }
-                }
-                "img" => {
-                    if let Some(id_ref) = string_attr(&e, "binaryItemIDRef") {
-                        pic.bin_id = parse_hwpx_bin_id(&id_ref);
-                    }
-                }
-                _ => {}
-            },
-            Event::Start(e) => {
-                // `<hp:img>` can appear as a start+end pair in some
-                // HWPX variants — handle that shape too so the bin_id
-                // is still captured.
-                if local_name(&e) == "img" {
-                    if let Some(id_ref) = string_attr(&e, "binaryItemIDRef") {
-                        pic.bin_id = parse_hwpx_bin_id(&id_ref);
-                    }
-                }
-                skip_until_close(reader, e.name().as_ref())?;
+    let (mut shell, bodies) = parse_shell(reader, start)?;
+    if shell.len() > 2 {
+        shell.drain(1..shell.len() - 1);
+    }
+    let (bin_id, width_hwpu, height_hwpu) = picture_basics(&shell);
+    let caption = bodies.into_iter().flatten().collect();
+    Ok(PictureControl { bin_id, width_hwpu, height_hwpu, shell, caption })
+}
+
+/// Which image a `<hp:pic>` shows (`<hc:img binaryItemIDRef="image1">`)
+/// and how large (`<hp:curSz>`, or `<hp:orgSz>` in the many documents
+/// that leave the former 0).
+pub(crate) fn picture_basics(shell: &[String]) -> (u16, u32, u32) {
+    let xml = shell.concat();
+    let mut reader = Reader::from_str(&xml);
+    let (mut bin_id, mut current, mut original) = (0, (0, 0), (0, 0));
+    while let Ok(event) = reader.read_event() {
+        let (Event::Start(e) | Event::Empty(e)) = &event else {
+            if matches!(event, Event::Eof) {
+                break;
             }
-            Event::Eof => {
-                return Err(IrError::Invalid(
-                    "unexpected EOF inside <hp:pic>".into(),
-                ));
+            continue;
+        };
+        let size = || (u32_attr(e, "width").unwrap_or(0), u32_attr(e, "height").unwrap_or(0));
+        match local_name(e) {
+            "curSz" => current = size(),
+            "orgSz" => original = size(),
+            "img" => {
+                if let Some(id_ref) = string_attr(e, "binaryItemIDRef") {
+                    bin_id = parse_hwpx_bin_id(&id_ref);
+                }
             }
             _ => {}
         }
-        buf.clear();
     }
-    Ok(pic)
+    let or = |a: u32, b: u32| if a > 0 { a } else { b };
+    (bin_id, or(current.0, original.0), or(current.1, original.1))
 }
 
 /// `"image12"` → `12`. Strips the literal `image` prefix that HWPX
@@ -594,6 +599,7 @@ fn parse_table<R: BufRead>(
         // every cell's text on re-layout.
         border_fill_id: u32_attr(start, "borderFillIDRef").unwrap_or(0) as u16,
         cell_spacing: u32_attr(start, "cellSpacing").unwrap_or(0) as i16,
+        no_adjust: u32_attr(start, "noAdjust").unwrap_or(0) != 0,
         ..TableControl::default()
     };
     // Placement, split mode and header repeat, packed into the same
@@ -606,6 +612,8 @@ fn parse_table<R: BufRead>(
     } | (u32_attr(start, "repeatHeader").unwrap_or(0) & 1) << 2;
     let mut layout = object_layout(start);
     let mut has_pos = false;
+    // Which `extra_xml` slot the next unknown child belongs in.
+    let mut slot = 0;
 
     let mut buf = Vec::new();
     loop {
@@ -615,18 +623,23 @@ fn parse_table<R: BufRead>(
         {
             Event::End(e) if local_name_bytes(e.name().as_ref()) == "tbl" => break,
             Event::Start(e) => match local_name(&e) {
-                "tr" => parse_row(reader, &mut table)?,
+                "tr" => {
+                    slot = 2;
+                    parse_row(reader, &mut table)?
+                }
                 // `<hp:tc>` can sit directly under `<hp:tbl>` in some
                 // variants (no `<hp:tr>` wrapper). Accept both forms.
                 "tc" => {
+                    slot = 2;
                     let cell = parse_cell(reader, &e)?;
                     table.cells.push(cell);
                 }
-                _ => skip_until_close(reader, e.name().as_ref())?,
+                _ => table.extra_xml[slot].push_str(&element_xml(reader, &e)?),
             },
             // `<hp:inMargin …/>` is an empty element directly under
             // `<hp:tbl>` — the table's inner cell padding.
             Event::Empty(e) if local_name(&e) == "inMargin" => {
+                slot = slot.max(1);
                 table.padding = [
                     u32_attr(&e, "left").unwrap_or(0) as i16,
                     u32_attr(&e, "right").unwrap_or(0) as i16,
@@ -634,11 +647,16 @@ fn parse_table<R: BufRead>(
                     u32_attr(&e, "bottom").unwrap_or(0) as i16,
                 ];
             }
-            Event::Empty(e) => {
+            Event::Empty(e) if matches!(local_name(&e), "sz" | "pos" | "outMargin") => {
                 has_pos |= local_name(&e) == "pos";
                 read_placement(&e, &mut layout);
             }
-             Event::Text(_) | Event::CData(_) => {}
+            Event::Empty(e) => {
+                let mut xml = Writer::new(Vec::new());
+                write_xml(&mut xml, Event::Empty(e))?;
+                table.extra_xml[slot].push_str(&take_xml(&mut xml)?);
+            }
+            Event::Text(_) | Event::CData(_) => {}
             Event::Eof => {
                 return Err(IrError::Invalid(
                     "unexpected EOF inside <hp:tbl>".into(),
@@ -785,8 +803,16 @@ fn parse_sub_list<R: BufRead>(reader: &mut Reader<R>) -> Result<Vec<Paragraph>, 
                 "p" => {
                     let mut para = parse_paragraph(reader, &e, &mut scratch)?;
                     // Hangul leaves one-column definitions in cells;
-                    // columns mean nothing there.
-                    para.controls.retain(|c| super::columns::definition(c).is_none());
+                    // columns mean nothing there, so they are only kept.
+                    let mut unused = Vec::new();
+                    para.controls.retain(|c| match super::columns::definition(c) {
+                        Some(data) => {
+                            unused.push(InlineXml { at: 0, xml: super::columns::to_xml(data) });
+                            false
+                        }
+                        None => true,
+                    });
+                    para.inline_xml.splice(0..0, unused);
                     paragraphs.push(para);
                 }
                 _ => skip_until_close(reader, e.name().as_ref())?,
@@ -811,28 +837,15 @@ fn parse_sub_list<R: BufRead>(reader: &mut Reader<R>) -> Result<Vec<Paragraph>, 
 fn parse_sec_pr<R: BufRead>(reader: &mut Reader<R>) -> Result<SectionProperties, IrError> {
     let mut props = SectionProperties::default();
     let mut buf = Vec::new();
-    let mut depth = 1;
 
-    while depth > 0 {
+    loop {
         match reader
             .read_event_into(&mut buf)
             .map_err(|e| xml_err("secPr", e))?
         {
-            Event::End(e) if local_name_bytes(e.name().as_ref()) == "secPr" => {
-                depth -= 1;
-            }
-            Event::Start(e) => {
-                // pagePr sometimes appears as non-empty with margin child.
-                let name = local_name(&e);
-                if name == "pagePr" {
-                    props.page_width_hwpu = u32_attr(&e, "width").unwrap_or(0);
-                    props.page_height_hwpu = u32_attr(&e, "height").unwrap_or(0);
-                    // Fall through — margin comes next as an Empty event.
-                } else {
-                    depth += 1;
-                }
-            }
-            Event::Empty(e) => match local_name(&e) {
+            Event::End(e) if local_name_bytes(e.name().as_ref()) == "secPr" => break,
+            // pagePr sometimes appears as non-empty with margin child.
+            Event::Start(e) | Event::Empty(e) => match local_name(&e) {
                 "pagePr" => {
                     props.page_width_hwpu = u32_attr(&e, "width").unwrap_or(0);
                     props.page_height_hwpu = u32_attr(&e, "height").unwrap_or(0);
@@ -847,9 +860,6 @@ fn parse_sec_pr<R: BufRead>(reader: &mut Reader<R>) -> Result<SectionProperties,
                 }
                 _ => {}
             },
-            Event::End(_) => {
-                depth -= 1;
-            }
             Event::Eof => {
                 return Err(IrError::Invalid(
                     "unexpected EOF inside <hp:secPr>".into(),

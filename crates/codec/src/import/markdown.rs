@@ -150,6 +150,7 @@ pub fn from_gfm_markdown(src: &str) -> Result<IrDocument, IrError> {
                         // cell-size defaults take over downstream.
                         width_hwpu: 0,
                         height_hwpu: 0,
+                        ..Default::default()
                     }),
                     caption_text: None,
                 });

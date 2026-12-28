@@ -42,14 +42,24 @@ use hwp_transpiler_core::ir::{
 /// but breaks HWP5-sourced ones (`BIN000N.png`).
 type BinLookup = HashMap<u16, String>;
 
-/// Namespace declarations that go on the root `<hs:sec>`. Hancom
-/// viewers accept a trimmed set (just `hp` / `hs` / `hc`) in
-/// practice; we keep it minimal to reduce bytes-on-disk without
-/// risking a schema rejection.
+/// Namespace declarations that go on the root `<hs:sec>`: the set
+/// Hancom writes, since XML kept from the source may use any of them.
 const NS_DECL: &str = concat!(
+    r#"xmlns:ha="http://www.hancom.co.kr/hwpml/2011/app" "#,
     r#"xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" "#,
+    r#"xmlns:hp10="http://www.hancom.co.kr/hwpml/2016/paragraph" "#,
     r#"xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" "#,
-    r#"xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core""#,
+    r#"xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" "#,
+    r#"xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" "#,
+    r#"xmlns:hhs="http://www.hancom.co.kr/hwpml/2011/history" "#,
+    r#"xmlns:hm="http://www.hancom.co.kr/hwpml/2011/master-page" "#,
+    r#"xmlns:hpf="http://www.hancom.co.kr/schema/2011/hpf" "#,
+    r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+    r#"xmlns:opf="http://www.idpf.org/2007/opf/" "#,
+    r#"xmlns:ooxmlchart="http://www.hancom.co.kr/hwpml/2016/ooxmlchart" "#,
+    r#"xmlns:hwpunitchar="http://www.hancom.co.kr/hwpml/2016/HwpUnitChar" "#,
+    r#"xmlns:epub="http://www.idpf.org/2007/ops" "#,
+    r#"xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0""#,
 );
 
 /// Valid id ranges for the header collections the written archive
@@ -114,10 +124,11 @@ impl ShapeRefBounds {
         for ctrl in &mut p.controls {
             match &mut ctrl.kind {
                 ControlKind::Table(t) => self.clamp_table(t),
-                ControlKind::TextBox(b) => {
-                    b.bodies.iter_mut().flatten().for_each(|p| self.clamp_paragraph(p))
-                }
-                _ => {}
+                other => other
+                    .paragraph_lists_mut()
+                    .into_iter()
+                    .flatten()
+                    .for_each(|p| self.clamp_paragraph(p)),
             }
         }
     }
@@ -414,16 +425,13 @@ fn emit_paragraph(
 
     // HWPX paragraph bodies are structured as a sequence of `<hp:run>`s.
     // If the paragraph has char_shape_runs, split at each boundary so
-    // each run carries the right charPrIDRef. Controls (tables,
-    // pictures) hang off the last run regardless — HWPX allows
-    // multiple `<hp:t>` + nested controls within a single run.
+    // each run carries the right charPrIDRef.
     if para.char_shape_runs.is_empty() {
         // No style info captured — emit one run with default style
         // and hang every control off it so nested tables survive.
         let text: Vec<u16> = para.text.encode_utf16().collect();
         let range = (0, text.len() as u32, text.as_slice());
-        let inline = crate::inline_objects::offsets(para);
-        emit_run_with_range(para, out, 0, range, true, &inline, bin_lookup);
+        emit_run_with_range(out, 0, range, &inline_content(para), bin_lookup);
     } else {
         emit_paragraph_as_split_runs(para, out, bin_lookup);
     }
@@ -441,10 +449,30 @@ fn emit_paragraph(
     out.push_str("</hp:p>");
 }
 
+/// Something that stands between the characters of a paragraph.
+#[derive(Clone, Copy)]
+enum Inline<'a> {
+    Object(&'a ControlKind),
+    Xml(&'a str),
+}
+
+/// What stands in the paragraph's text and where (UTF-16 offset), in
+/// text order. XML kept at an object's offset goes before the object:
+/// what follows it is one further, past its mark.
+fn inline_content(para: &Paragraph) -> Vec<(Inline<'_>, u32)> {
+    let mut all: Vec<_> =
+        para.inline_xml.iter().map(|x| (Inline::Xml(x.xml.as_str()), x.at)).collect();
+    all.extend(
+        crate::inline_objects::offsets(para)
+            .into_iter()
+            .map(|(i, at)| (Inline::Object(&para.controls[i].kind), at)),
+    );
+    all.sort_by_key(|(_, at)| *at);
+    all
+}
+
 /// Walk the paragraph's char_shape_runs, emitting one `<hp:run>` per
-/// contiguous stretch. Tables, equations and text boxes go into the run
-/// their mark falls in; the last run also emits any pictures — HWPX
-/// keeps those inside a run, not as paragraph-level siblings.
+/// contiguous stretch, each with the objects whose mark falls in it.
 fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: &BinLookup) {
     let text_u16: Vec<u16> = para.text.encode_utf16().collect();
     let total = text_u16.len() as u32;
@@ -461,7 +489,7 @@ fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: 
         Some(map) => map.get(raw as usize).copied().unwrap_or(total),
         None => raw,
     };
-    let inline = crate::inline_objects::offsets(para);
+    let inline = inline_content(para);
     let mut placed = 0;
     for (i, run) in para.char_shape_runs.iter().enumerate() {
         let end = para
@@ -477,11 +505,9 @@ fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: 
             placed + inline[placed..].iter().take_while(|(_, o)| *o < end).count()
         };
         emit_run_with_range(
-            para,
             out,
             run.char_shape_id,
             (at(run.start), end, &text_u16),
-            is_last,
             &inline[placed..upto],
             bin_lookup,
         );
@@ -490,17 +516,13 @@ fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: 
 }
 
 /// Emit a single `<hp:run>` over `range`, the `(start, end,
-/// full_utf16)` slice of the paragraph it covers. `is_last` marks the
-/// paragraph's final run, which carries its pictures. `inline` lists
-/// the tables, equations and text boxes anchored in this run (control
-/// index, offset), written between the text around them.
+/// full_utf16)` slice of the paragraph it covers. `inline` lists what
+/// is anchored in this run, written between the text around it.
 fn emit_run_with_range(
-    para: &Paragraph,
     out: &mut String,
     char_shape_id: u32,
     range: (u32, u32, &[u16]),
-    is_last: bool,
-    inline: &[(usize, u32)],
+    inline: &[(Inline<'_>, u32)],
     bin_lookup: &BinLookup,
 ) {
     out.push_str(&format!(r#"<hp:run charPrIDRef="{char_shape_id}">"#));
@@ -512,24 +534,9 @@ fn emit_run_with_range(
         if s < e { String::from_utf16_lossy(&full_utf16[s..e]) } else { String::new() }
     };
 
-    // Real HWPX puts pictures (`<hp:pic>`) *before* the run's `<hp:t>`. The IR's text carries U+FFFC object-
-    // replacement markers as positional placeholders for those
-    // controls — they must NOT round-trip into the output, otherwise
-    // Hancom viewers render the literal "obj" glyph and the picture
-    // ends up double-stamped or visually broken.
-    if is_last {
-        for ctrl in &para.controls {
-            match &ctrl.kind {
-                ControlKind::Picture(p) => emit_picture(p, out, bin_lookup),
-                // Tables, equations and text boxes go into the text
-                // below: a table's anchor line is the one it sits in.
-                // Shapes without text have no XML form here yet and
-                // drop silently. Documented gap.
-                _ => {}
-            }
-        }
-    }
-
+    // The IR's text carries U+FFFC as a placeholder for its objects.
+    // It must not reach the output: Hancom viewers would draw the
+    // literal "obj" glyph.
     let emit_text = |text: String, out: &mut String| {
         let visible_text: String = text.chars().filter(|c| *c != '\u{FFFC}').collect();
         if !visible_text.is_empty() {
@@ -537,14 +544,19 @@ fn emit_run_with_range(
         }
     };
     let mut from = start;
-    for (ctrl, at) in inline {
-        emit_text(slice(from, *at), out);
-        from = from.max(*at);
-        match &para.controls[*ctrl].kind {
-            ControlKind::Table(t) => emit_table(t, out, bin_lookup),
-            ControlKind::Equation(eq) => super::shape::emit_equation(eq, out),
-            ControlKind::TextBox(b) => emit_text_box(b, out, bin_lookup),
-            _ => {}
+    for (item, at) in inline {
+        // Past the end means at the end.
+        let at = (*at).min(end.max(start));
+        emit_text(slice(from, at), out);
+        from = from.max(at);
+        match item {
+            Inline::Object(ControlKind::Table(t)) => emit_table(t, out, bin_lookup),
+            Inline::Object(ControlKind::Equation(eq)) => super::shape::emit_equation(eq, out),
+            Inline::Object(ControlKind::TextBox(b)) => emit_text_box(b, out, bin_lookup),
+            Inline::Object(ControlKind::Picture(p)) => emit_picture(p, out, bin_lookup),
+            // Shapes HWP5 has and the IR doesn't type: a known gap.
+            Inline::Object(ControlKind::Unknown { .. }) => {}
+            Inline::Xml(xml) => out.push_str(xml),
         }
     }
     emit_text(slice(from, end), out);
@@ -602,8 +614,9 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
             r#"textWrap="{wrap}" textFlow="{flow}" lock="0" "#,
             r#"dropcapstyle="None" pageBreak="{brk}" repeatHeader="{rep}" "#,
             r#"rowCnt="{rows}" colCnt="{cols}" cellSpacing="{spacing}" "#,
-            r#"borderFillIDRef="{border}" noAdjust="0">"#,
+            r#"borderFillIDRef="{border}" noAdjust="{fixed}">"#,
         ),
+        fixed = t.no_adjust as u8,
         z = l.map_or(0, |l| l.z_order),
         wrap = pick(21, 7, &["SQUARE", "TOP_AND_BOTTOM", "BEHIND_TEXT", "IN_FRONT_OF_TEXT"], "TOP_AND_BOTTOM"),
         flow = pick(24, 3, &["BOTH_SIDES", "LEFT_ONLY", "RIGHT_ONLY", "LARGEST_ONLY"], "BOTH_SIDES"),
@@ -649,6 +662,10 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
         })
         .sum::<u32>()
         .max(1);
+    // Source inner padding when there is a source, 0 included; the
+    // Hancom default only for from-scratch tables. A different padding
+    // changes each cell's text width → re-wrap.
+    let im = if l.is_none() && t.padding == [0; 4] { [141; 4] } else { t.padding };
     let om = l.map_or([283; 4], |l| l.out_margin);
     out.push_str(&format!(
         concat!(
@@ -657,8 +674,10 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
             r#"allowOverlap="{ovl}" holdAnchorAndSO="0" vertRelTo="{vrel}" horzRelTo="{hrel}" "#,
             r#"vertAlign="{valign}" horzAlign="{halign}" vertOffset="{voff}" horzOffset="{hoff}"/>"#,
             r#"<hp:outMargin left="{ol}" right="{or}" top="{ot}" bottom="{ob}"/>"#,
-            r#"<hp:inMargin left="{il}" right="{ir}" top="{it}" bottom="{ib}"/>"#,
+            r#"{before}<hp:inMargin left="{il}" right="{ir}" top="{it}" bottom="{ib}"/>{after}"#,
         ),
+        before = t.extra_xml[0],
+        after = t.extra_xml[1],
         w = l.map_or(table_w, |l| l.width.max(1)),
         h = l.map_or(table_h, |l| l.height.max(1)),
         tac = if l.is_some() { a & 1 } else { 1 },
@@ -674,13 +693,7 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
         voff = l.map_or(0, |l| l.vert_offset as u32),
         hoff = l.map_or(0, |l| l.horz_offset as u32),
         ol = om[0], or = om[1], ot = om[2], ob = om[3],
-        // Source inner padding when captured; the Hancom default
-        // (141 all round) only for from-scratch tables. A different
-        // padding changes each cell's text width → re-wrap.
-        il = if t.padding == [0; 4] { 141 } else { t.padding[0] },
-        ir = if t.padding == [0; 4] { 141 } else { t.padding[1] },
-        it = if t.padding == [0; 4] { 141 } else { t.padding[2] },
-        ib = if t.padding == [0; 4] { 141 } else { t.padding[3] },
+        il = im[0], ir = im[1], it = im[2], ib = im[3],
     ));
 
     // Group cells by row-index into `<hp:tr>` wrappers so the output
@@ -701,6 +714,7 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
         out.push_str("</hp:tr>");
     }
 
+    out.push_str(&t.extra_xml[2]);
     out.push_str("</hp:tbl>");
 }
 
@@ -765,7 +779,12 @@ fn emit_cell(cell: &TableCell, out: &mut String, bin_lookup: &BinLookup, hwp5_so
     // Hancom's standard 510 (left/right) / 141 (top/bottom) HWPU.
     let pad = cell.padding_hwpu;
     // A zero from an HWP5 cell is an authored zero, not "unset".
-    let or = |v: u16, default: i32| if v > 0 || hwp5_source { v as i32 } else { default };
+    // All ones means "none of its own"; HWPX spells that in 32 bits.
+    let or = |v: u16, default: u32| match v {
+        u16::MAX => u32::MAX,
+        0 if !hwp5_source => default,
+        _ => v as u32,
+    };
     let pad_l = or(pad[0], 510);
     let pad_r = or(pad[1], 510);
     let pad_t = or(pad[2], 141);
@@ -804,22 +823,44 @@ fn emit_text_box(b: &TextBoxControl, out: &mut String, bin_lookup: &BinLookup) {
     }
 }
 
-/// Emit `<hp:pic>` for a `PictureControl`. The IR carries only the
-/// minimum (`bin_id`, `width_hwpu`, `height_hwpu`); we fill in the
-/// rest of the children with the defaults observed on Hancom-authored
-/// fixtures so the picture renders correctly in HWP / rhwp viewers
-/// instead of getting dropped or zero-sized.
+/// Emit `<hp:pic>`: the element it came as, brought in line with the
+/// typed fields, or a plain inline picture when there is none.
 fn emit_picture(pic: &PictureControl, out: &mut String, bin_lookup: &BinLookup) {
+    // The manifest stem (`image1`, `BIN0001`, …) for this picture.
+    let bin_ref = || {
+        let known = bin_lookup.get(&pic.bin_id).cloned();
+        known.unwrap_or_else(|| format!("image{}", pic.bin_id))
+    };
+    let mut shell = pic.shell.clone();
+    if shell.is_empty() {
+        shell.push(plain_picture(pic, &bin_ref()));
+    } else {
+        let (bin_id, w, h) = super::section_xml::picture_basics(&shell);
+        if bin_id != pic.bin_id {
+            super::shape::set_attr(&mut shell, "hc:img", "binaryItemIDRef", |_| Some(bin_ref()));
+        }
+        if (w, h) != (pic.width_hwpu, pic.height_hwpu) {
+            super::shape::resize_picture(&mut shell, (w, h), (pic.width_hwpu, pic.height_hwpu));
+        }
+    }
+    if shell.len() < 2 && !pic.caption.is_empty() {
+        super::shape::open_caption(&mut shell, pic.width_hwpu);
+    }
+    for (i, part) in shell.iter().enumerate() {
+        out.push_str(part);
+        if i == 0 && shell.len() > 1 {
+            for (k, p) in pic.caption.iter().enumerate() {
+                emit_paragraph(p, out, k as u32, bin_lookup, None);
+            }
+        }
+    }
+}
+
+/// `<hp:pic>` from the bare minimum, the rest filled in with what
+/// Hancom writes, so viewers neither drop it nor draw it zero-sized.
+fn plain_picture(pic: &PictureControl, bin_ref: &str) -> String {
     let w = pic.width_hwpu.max(1);
     let h = pic.height_hwpu.max(1);
-    // Resolve the actual manifest stem (`image1`, `BIN0001`, …)
-    // for this picture's bin_id. Falls back to `image{N}` for HWPX-
-    // sourced docs whose BinData entries don't appear in the
-    // lookup yet (test fixtures with synthetic IRs).
-    let bin_ref = bin_lookup
-        .get(&pic.bin_id)
-        .cloned()
-        .unwrap_or_else(|| format!("image{}", pic.bin_id));
     // Each `<hp:pic>` needs a globally-unique `id` — Hancom-authored
     // docs use large random integers (the GSO instance id) and some
     // viewers cross-reference them when laying out multiple pictures
@@ -828,7 +869,7 @@ fn emit_picture(pic: &PictureControl, out: &mut String, bin_lookup: &BinLookup) 
     // out of the run-charPr / paraPr IDRef numeric range).
     let pic_id: u32 = 1_000_000 + pic.bin_id as u32;
     let instid: u32 = 2_000_000 + pic.bin_id as u32;
-    out.push_str(&format!(
+    format!(
         concat!(
             r#"<hp:pic id="{pic_id}" zOrder="0" numberingType="PICTURE" "#,
             r#"textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" "#,
@@ -867,7 +908,7 @@ fn emit_picture(pic: &PictureControl, out: &mut String, bin_lookup: &BinLookup) 
         bin = bin_ref,
         pic_id = pic_id,
         instid = instid,
-    ));
+    )
 }
 
 pub(super) fn escape_xml(s: &str) -> String {

@@ -1223,7 +1223,7 @@ fn styled_paragraph_text(
 /// `①` glyph appears at both `U+F2B1` and `U+F02B1`. Returns `None` for
 /// anything outside the recognised range; callers fall back to the
 /// original char.
-pub(super) fn translate_pua_bullet(c: char) -> Option<char> {
+pub(crate) fn translate_pua_bullet(c: char) -> Option<char> {
     let n = c as u32;
     if (0xF02B1..=0xF02C4).contains(&n) {
         return char::from_u32(0x2460 + (n - 0xF02B1));
@@ -1412,6 +1412,7 @@ mod tests {
                         bin_id: 1,
                         width_hwpu: 7200,
                         height_hwpu: 3600,
+                        ..Default::default()
                     }),
                     caption_text: Some(
                         "그림 \u{FFFC}. 시스템 전체 아키텍처".into(),
@@ -1455,6 +1456,7 @@ mod tests {
                         bin_id: 7,
                         width_hwpu: 7200,
                         height_hwpu: 3600,
+                        ..Default::default()
                     }),
                     caption_text: Some("그림 \u{FFFC}. 연구팀 구성 도식".into()),
                 }],
@@ -1503,6 +1505,7 @@ mod tests {
                 controls: vec![Control {
                     kind: ControlKind::Picture(PictureControl {
                         bin_id: 1, width_hwpu: 0, height_hwpu: 0,
+                        ..Default::default()
                     }),
                     caption_text: None,
                 }],
@@ -1534,6 +1537,7 @@ mod tests {
             controls: vec![Control {
                 kind: ControlKind::Picture(PictureControl {
                     bin_id: 1, width_hwpu: 0, height_hwpu: 0,
+                    ..Default::default()
                 }),
                 caption_text: None,
             }],
@@ -1545,6 +1549,7 @@ mod tests {
                 controls: vec![Control {
                     kind: ControlKind::Picture(PictureControl {
                         bin_id: 2, width_hwpu: 0, height_hwpu: 0,
+                        ..Default::default()
                     }),
                     caption_text: None,
                 }],
@@ -1587,6 +1592,7 @@ mod tests {
                         bin_id: 1,
                         width_hwpu: 0,
                         height_hwpu: 0,
+                        ..Default::default()
                     }),
                     caption_text: None,
                 }],

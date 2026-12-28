@@ -25,9 +25,10 @@
 //! ...
 //! END TABLE[tbl-s0-p1-c0]
 //!
-//! FIGURE[id=fig-3,bin_id=3,width_mm=84,height_mm=52,caption_ref=cap-fig-3]
-//! CAPTION[id=cap-fig-3,for=fig-3]
-//! TEXT: 시스템 전체 아키텍처
+//! FIGURE[id=fig-3,bin_id=3,width_mm=84,height_mm=52,caption_ref=cap-fig-3,xml=…]
+//! CAPTION[id=cap-fig-3,for=fig-3,body=1,number=2]
+//! TEXT[par-s0-p2-c0-cap-p0,para_shape=46,char_shape=96,ctrls=3:…]: 그림 . 시스템 전체 아키텍처
+//! END CAPTION[cap-fig-3]
 //!
 //! PARAGRAPH[id=par-s0-p4,para_shape=0,char_shape=0]
 //! TEXT: 총예산 ￼ 원
@@ -41,10 +42,16 @@
 //! END TEXTBOX[box-s0-p4-c1]
 //! ```
 //!
-//! EQUATION, TEXTBOX and a TABLE with `inline=1` belong to the paragraph
-//! before them; the k-th U+FFFC in its text marks the k-th one's place
-//! in the sentence. A TABLE without it follows a bare PARAGRAPH record
-//! (in a cell: carries `anchor=`) describing the paragraph it fills.
+//! EQUATION, TEXTBOX and a TABLE or FIGURE with `inline=1` belong to the
+//! paragraph before them; the k-th U+FFFC in its text marks the k-th
+//! one's place in the sentence. A TABLE or FIGURE without it follows a
+//! bare PARAGRAPH record (in a cell: carries `anchor=`) describing the
+//! paragraph it fills.
+//!
+//! `xml=` and `ctrls=offset:key|…` name HWPX fragments the format has no
+//! records for (picture frames, fields, automatic numbers, notes); see
+//! `xml_parts`. Offset `$` is the end of the text. Captions from HWP5
+//! are a bare CAPTION and TEXT without `body=1`.
 //!
 //! **ID scheme** — purely positional, not derived from HWP5's
 //! `instance_id` (empirically many 한컴 documents assign the same
@@ -66,7 +73,7 @@
 //!   globally unique.
 
 use hwp_transpiler_core::ir::{
-    CharShape, ControlKind, EquationControl, IrDocument, Paragraph, PictureControl, TableCell,
+    ControlKind, EquationControl, IrDocument, Paragraph, PictureControl, TableCell,
     TableControl, TextBoxControl,
 };
 use hwp_transpiler_core::semantics::{
@@ -98,7 +105,11 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
     // Hancom re-runs line layout — correct-by-construction, and the
     // LLM context stays slimmer. Archive exports keep the carry for
     // pixel-fidelity replay of HWP5-sourced layout.
-    let carry_lineseg = !opts.skip_section_bytes;
+    // The keys of XML parts lead nowhere without the assets block.
+    let carry = Carry {
+        lineseg: !opts.skip_section_bytes,
+        xml: opts.asset_mode != super::markdown::AssetMode::None,
+    };
     let mut out = String::new();
     out.push_str(super::markdown::FORMAT_HEADER_LLM);
     out.push('\n');
@@ -140,6 +151,20 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
         .map(|s| crate::inline_objects::count(&s.paragraphs))
         .collect();
     let has_objects = objects.iter().any(|&n| n > 0);
+    // Likewise for captions, and for Hancom's boxed digits, which used
+    // to be written as ①②③.
+    let captions: Vec<usize> = doc
+        .sections
+        .iter()
+        .map(|s| crate::inline_objects::count_captions(&s.paragraphs))
+        .collect();
+    let has_captions = captions.iter().any(|&n| n > 0);
+    let mut has_glyphs = false;
+    for section in &doc.sections {
+        crate::inline_objects::walk(&section.paragraphs, &mut |p| {
+            has_glyphs |= p.text.chars().any(|c| super::markdown::translate_pua_bullet(c).is_some());
+        });
+    }
     let mut pages = super::pages::PageMarkers::new(doc, opts.page_markers);
     for (si, section) in doc.sections.iter().enumerate() {
         // Carry the source `<hp:secPr>` verbatim (base64 — it's XML,
@@ -160,18 +185,23 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
             .or(hwp5_sec_pr.as_deref())
             .map(|xml| format!(",sec_pr={}", STANDARD.encode(xml)))
             .unwrap_or_default();
-        let objects_attr = if has_objects {
-            format!(",objects={}", objects[si])
-        } else {
-            String::new()
-        };
+        let mut objects_attr = String::new();
+        if has_objects {
+            objects_attr.push_str(&format!(",objects={}", objects[si]));
+        }
+        if has_captions {
+            objects_attr.push_str(&format!(",captions={}", captions[si]));
+        }
+        if has_glyphs {
+            objects_attr.push_str(",glyphs=raw");
+        }
         line(&mut out, &format!("SECTION[id=sec-{si}{objects_attr}{sec_pr_attr}]"));
         out.push('\n');
         for (pi, para) in section.paragraphs.iter().enumerate() {
             let par_path = format!("s{si}-p{pi}");
             let start = out.len();
             let columns = crate::hwpx::columns::own_definitions(section, pi);
-            emit_paragraph(doc, para, &mut out, &llm, &par_path, carry_lineseg, &columns);
+            emit_paragraph(doc, para, &mut out, &llm, &par_path, carry, &columns);
             pages.mark_paragraph(si, pi, &mut out, start);
         }
     }
@@ -318,11 +348,15 @@ fn escape_text(s: &str) -> String {
 /// Whitespace is kept as authored: forms indent with leading spaces
 /// and pad with runs of them, so trimming or squeezing moves every
 /// line break. Soft hyphens are dropped, and so are object anchors but
-/// for those of tables, equations and text boxes: their U+FFFC says
-/// where in the sentence the record that follows belongs. Run starts
-/// are stored in raw PARA_TEXT units (a tab or anchor takes 8); they
-/// are mapped to UTF-16 offsets in the returned text.
-fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>) {
+/// for those of tables, pictures, equations and text boxes: their
+/// U+FFFC says where in the sentence the record that follows belongs.
+/// Run starts are stored in raw PARA_TEXT units (a tab or anchor takes
+/// 8); they are mapped to UTF-16 offsets in the returned text.
+///
+/// The third part is the `,ctrls=` attribute: the paragraph's XML
+/// parts on the same offsets, or `$` for the end so that a part closing
+/// the text still closes it after an edit.
+fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>, String) {
     const PARA_TEXT: u16 = 0x0043;
     let raw_map = para
         .raw_records
@@ -344,7 +378,6 @@ fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>) {
         if matches!(c, '\u{FFFC}' | '\u{00AD}') && !kept_mark {
             continue;
         }
-        let c = super::markdown::translate_pua_bullet(c).unwrap_or(c);
         text.push(c);
         dst += c.len_utf16() as u32;
     }
@@ -365,13 +398,51 @@ fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>) {
     }
     // Marks alone say nothing the records' order doesn't, unless the
     // character shape changes between them. For a paragraph that only
-    // holds a table not even that, nor the blanks beside it.
+    // holds a table or picture not even that. Blanks beside one do
+    // count: they push it aside.
     let sentence = para.controls.iter().any(crate::inline_objects::is_inline_object);
-    let marks_only = text.chars().all(|c| c == '\u{FFFC}' || (!sentence && c.is_whitespace()));
-    if text.trim().is_empty() || (marks_only && (!sentence || runs.len() < 2)) {
+    let marks_only = text.chars().all(|c| c == '\u{FFFC}');
+    if marks_only && (!sentence || runs.len() < 2) {
         text.clear();
     }
-    (text, runs)
+    let mut ctrls: Vec<String> = Vec::new();
+    for x in &para.inline_xml {
+        let key = crate::xml_parts::key(&x.xml);
+        ctrls.push(match dst_at.get(x.at as usize) {
+            Some(&at) if at < dst => format!("{at}:{key}"),
+            _ => format!("$:{key}"),
+        });
+    }
+    let ctrls = if ctrls.is_empty() { String::new() } else { format!(",ctrls={}", ctrls.join("|")) };
+    (text, runs, ctrls)
+}
+
+/// Which layout data goes into the body besides the text and shape ids.
+#[derive(Clone, Copy)]
+struct Carry {
+    /// `lineseg=`
+    lineseg: bool,
+    /// `xml=` and `ctrls=`
+    xml: bool,
+}
+
+/// What a paragraph's record says beyond its shape ids: style, forced
+/// breaks, and the XML parts in it.
+fn extras_attr(para: &Paragraph, ctrls: &str, carry: Carry) -> String {
+    let mut out = String::new();
+    if para.header.style_id != 0 {
+        out.push_str(&format!(",style={}", para.header.style_id));
+    }
+    if para.header.page_break_before {
+        out.push_str(",page_break=1");
+    }
+    if para.header.column_break_before() {
+        out.push_str(",column_break=1");
+    }
+    if carry.xml {
+        out.push_str(ctrls);
+    }
+    out
 }
 
 /// `,runs=0:33|5:7` for a paragraph styled with more than one
@@ -390,10 +461,10 @@ fn emit_paragraph(
     out: &mut String,
     llm: &LlmOptions,
     path: &str,
-    carry_lineseg: bool,
+    carry: Carry,
     columns: &[&[u8]],
 ) {
-    let (text, runs) = llm_text(para);
+    let (text, runs, ctrls) = llm_text(para);
     let has_text = !text.is_empty();
     // Every paragraph gets a PARAGRAPH record — text paragraphs (with
     // a TEXT line), blank paragraphs (vertical rhythm, no TEXT line),
@@ -439,18 +510,13 @@ fn emit_paragraph(
         // line height rarely matches the source (e.g. 1100/1320), and
         // every under-advance accumulates into paragraph overlap down
         // the page. Carried whenever the source captured any layout.
-        if carry_lineseg && !para.line_segments.is_empty() {
+        if carry.lineseg && !para.line_segments.is_empty() {
             header.push_str(&format!(
                 ",lineseg={}",
                 super::super::lineseg_codec::encode(&para.line_segments)
             ));
         }
-        if para.header.page_break_before {
-            header.push_str(",page_break=1");
-        }
-        if para.header.column_break_before() {
-            header.push_str(",column_break=1");
-        }
+        header.push_str(&extras_attr(para, &ctrls, carry));
         // The column layout changes here (the section's opening one is
         // in `sec_pr=`).
         if let Some(data) = columns.last() {
@@ -465,22 +531,21 @@ fn emit_paragraph(
     }
 
     let mut settled = has_text;
-    for ci in emit_order(para, has_text) {
-        let c = &para.controls[ci];
+    for (ci, c) in para.controls.iter().enumerate() {
         let ctrl_path = format!("{path}-c{ci}");
+        let hang = if settled { Hang::Inline } else { Hang::Anchor };
         match &c.kind {
             ControlKind::Table(t) => {
-                let hang = if settled { Hang::Inline } else { Hang::Anchor };
-                emit_table(doc, t, out, llm, &ctrl_path, &para.text, carry_lineseg, hang);
+                emit_table(doc, t, out, llm, &ctrl_path, &para.text, carry, hang);
             }
             ControlKind::Picture(p) => {
-                emit_figure(p, c.caption_text.as_deref(), out);
+                emit_figure(doc, p, c.caption_text.as_deref(), out, llm, &ctrl_path, carry, hang);
             }
             ControlKind::Equation(eq) => {
                 emit_equation(eq, out, &ctrl_path);
             }
             ControlKind::TextBox(b) => {
-                emit_text_box(doc, b, out, llm, &ctrl_path, carry_lineseg);
+                emit_text_box(doc, b, out, llm, &ctrl_path, carry);
             }
             _ => continue,
         }
@@ -488,29 +553,26 @@ fn emit_paragraph(
     }
 }
 
-/// How a TABLE record says which paragraph the table hangs in.
+/// How a TABLE or FIGURE record says which paragraph it hangs in.
 #[derive(Clone, Copy)]
-enum Hang {
+enum Hang<'a> {
     /// The bare PARAGRAPH record before it describes that paragraph.
     Anchor,
     /// In a cell, which has no such record: the paragraph's shape ids
-    /// (paragraph, character) go on the TABLE itself.
-    CellAnchor(u16, u32),
+    /// (paragraph, character) and `extras_attr` go on the record itself.
+    CellAnchor(u16, u32, &'a str),
     /// The paragraph written last, along with its text.
     Inline,
 }
 
-/// Order to write a paragraph's controls in. TABLE, EQUATION and
-/// TEXTBOX records attach to the paragraph written last, whereas a
-/// picture becomes a paragraph of its own on import. So the former go
-/// first, in order — except after a bare PARAGRAPH record with no table
-/// to claim it, which the picture takes for its own anchor.
-fn emit_order(para: &Paragraph, after_text: bool) -> Vec<usize> {
-    let picture = |i: &usize| matches!(para.controls[*i].kind, ControlKind::Picture(_));
-    let last = after_text || para.controls.iter().any(|c| matches!(c.kind, ControlKind::Table(_)));
-    let mut order: Vec<usize> = (0..para.controls.len()).collect();
-    order.sort_by_key(|i| picture(i) == last);
-    order
+impl Hang<'_> {
+    fn attr(self) -> String {
+        match self {
+            Hang::Anchor => String::new(),
+            Hang::CellAnchor(ps, cs, extras) => format!(",anchor={ps}:{cs}{extras}"),
+            Hang::Inline => ",inline=1".into(),
+        }
+    }
 }
 
 /// TEXTBOX record: the box's paragraphs as `TEXT[…]` lines, the way a
@@ -523,7 +585,7 @@ fn emit_text_box(
     out: &mut String,
     llm: &LlmOptions,
     path: &str,
-    carry_lineseg: bool,
+    carry: Carry,
 ) {
     let id = format!("box-{path}");
     line(out, &format!(
@@ -534,7 +596,7 @@ fn emit_text_box(
         if i > 0 {
             line(out, &format!("TEXTBOX_BODY[id={id}-b{i}]"));
         }
-        emit_inner_paragraphs(doc, body, out, llm, &format!("{path}-b{i}"), carry_lineseg);
+        emit_inner_paragraphs(doc, body, out, llm, &format!("{path}-b{i}"), carry);
     }
     line(out, &format!("END TEXTBOX[{id}]"));
     out.push('\n');
@@ -547,17 +609,13 @@ fn emit_table(
     llm: &LlmOptions,
     path: &str,
     owner_para_text: &str,
-    carry_lineseg: bool,
-    hang: Hang,
+    carry: Carry,
+    hang: Hang<'_>,
 ) {
     let tbl_id = format!("tbl-{path}");
     let mut tbl_header =
         format!("TABLE[id={tbl_id},rows={},cols={}", t.rows, t.cols);
-    match hang {
-        Hang::Anchor => {}
-        Hang::CellAnchor(ps, cs) => tbl_header.push_str(&format!(",anchor={ps}:{cs}")),
-        Hang::Inline => tbl_header.push_str(",inline=1"),
-    }
+    tbl_header.push_str(&hang.attr());
     if llm.domain_hints {
         let domain = infer_table_domain(t, owner_para_text);
         if domain != TableDomain::Unknown {
@@ -598,6 +656,13 @@ fn emit_table(
             l.out_margin[3]
         ));
     }
+    if t.no_adjust {
+        tbl_header.push_str(",no_adjust=1");
+    }
+    if carry.xml && t.extra_xml.iter().any(|x| !x.is_empty()) {
+        let key = crate::xml_parts::key(&crate::xml_parts::join(&t.extra_xml));
+        tbl_header.push_str(&format!(",xml={key}"));
+    }
     tbl_header.push(']');
     line(out, &tbl_header);
 
@@ -616,7 +681,7 @@ fn emit_table(
     for (ci, cell) in t.cells.iter().enumerate() {
         let cell_path = format!("{path}-r{}c{}", cell.row, cell.col);
         let role = roles.get(ci).copied();
-        emit_cell(doc, cell, out, llm, &cell_path, role, carry_lineseg, t.layout.is_some());
+        emit_cell(doc, cell, out, llm, &cell_path, role, carry, t.layout.is_some());
     }
     line(out, &format!("END TABLE[{tbl_id}]"));
     out.push('\n');
@@ -746,7 +811,7 @@ fn emit_cell(
     llm: &LlmOptions,
     path: &str,
     role: Option<CellRole>,
-    carry_lineseg: bool,
+    carry: Carry,
     hwp5_source: bool,
 ) {
     let cell_id = format!("cell-{path}");
@@ -801,7 +866,7 @@ fn emit_cell(
     }
     header.push(']');
     line(out, &header);
-    emit_inner_paragraphs(doc, &cell.paragraphs, out, llm, path, carry_lineseg);
+    emit_inner_paragraphs(doc, &cell.paragraphs, out, llm, path, carry);
 }
 
 /// Paragraphs inside a container (table cell, text box).
@@ -811,12 +876,16 @@ fn emit_inner_paragraphs(
     out: &mut String,
     llm: &LlmOptions,
     path: &str,
-    carry_lineseg: bool,
+    carry: Carry,
 ) {
     for (pi, p) in paragraphs.iter().enumerate() {
-        let (text, runs) = llm_text(p);
+        let (text, runs, ctrls) = llm_text(p);
+        let extras = extras_attr(p, &ctrls, carry);
         let inner_par_path = format!("{path}-p{pi}");
-        let has_ctrl = !p.controls.is_empty();
+        let has_ctrl = p
+            .controls
+            .iter()
+            .any(|c| matches!(c.kind, ControlKind::Table(_) | ControlKind::Picture(_)));
         // An equation or text box needs the TEXT record even when
         // there's no text: it is the paragraph they attach to.
         let has_inline = p.controls.iter().any(crate::inline_objects::is_inline_object);
@@ -838,7 +907,7 @@ fn emit_inner_paragraphs(
                 .first()
                 .map(|r| r.char_shape_id)
                 .unwrap_or(0);
-            let lineseg_attr = if carry_lineseg && !p.line_segments.is_empty() {
+            let lineseg_attr = if carry.lineseg && !p.line_segments.is_empty() {
                 format!(
                     ",lineseg={}",
                     super::super::lineseg_codec::encode(&p.line_segments)
@@ -847,38 +916,37 @@ fn emit_inner_paragraphs(
                 String::new()
             };
             line(out, &format!(
-                "TEXT[par-{inner_par_path},para_shape={ps},char_shape={cs}{runs}{lineseg_attr}]: {text}",
+                "TEXT[par-{inner_par_path},para_shape={ps},char_shape={cs}{runs}{lineseg_attr}{extras}]: {text}",
                 runs = runs_attr(&runs),
                 ps = p.header.para_shape_id,
                 text = escape_text(&text),
             ));
         }
-        for ci in emit_order(p, true) {
-            let ctrl = &p.controls[ci];
+        for (ci, ctrl) in p.controls.iter().enumerate() {
+            // A paragraph that only anchors a table or picture has no
+            // TEXT record to carry its shape ids; hang them on that.
+            let hang = if settled {
+                Hang::Inline
+            } else {
+                let cs = p.char_shape_runs.first().map_or(0, |r| r.char_shape_id);
+                Hang::CellAnchor(p.header.para_shape_id, cs, &extras)
+            };
             let inner_ctrl_path = format!("{inner_par_path}-c{ci}");
             match &ctrl.kind {
                 ControlKind::Table(nested) => {
-                    // A cell paragraph that only anchors a table has
-                    // no TEXT record to carry its shape ids; hang them
-                    // on the nested TABLE instead.
-                    let hang = if settled {
-                        Hang::Inline
-                    } else {
-                        let cs = p.char_shape_runs.first().map_or(0, |r| r.char_shape_id);
-                        Hang::CellAnchor(p.header.para_shape_id, cs)
-                    };
                     emit_table(
-                        doc, nested, out, llm, &inner_ctrl_path, &p.text, carry_lineseg, hang,
+                        doc, nested, out, llm, &inner_ctrl_path, &p.text, carry, hang,
                     );
                 }
                 ControlKind::Picture(pic) => {
-                    emit_figure(pic, ctrl.caption_text.as_deref(), out);
+                    let caption = ctrl.caption_text.as_deref();
+                    emit_figure(doc, pic, caption, out, llm, &inner_ctrl_path, carry, hang);
                 }
                 ControlKind::Equation(eq) => {
                     emit_equation(eq, out, &inner_ctrl_path);
                 }
                 ControlKind::TextBox(b) => {
-                    emit_text_box(doc, b, out, llm, &inner_ctrl_path, carry_lineseg);
+                    emit_text_box(doc, b, out, llm, &inner_ctrl_path, carry);
                 }
                 _ => continue,
             }
@@ -952,7 +1020,16 @@ fn attr_safe(v: &str) -> bool {
     !v.is_empty() && !v.contains([',', ']', '\n', '\r'])
 }
 
-fn emit_figure(pic: &PictureControl, caption_text: Option<&str>, out: &mut String) {
+fn emit_figure(
+    doc: &IrDocument,
+    pic: &PictureControl,
+    caption_text: Option<&str>,
+    out: &mut String,
+    llm: &LlmOptions,
+    path: &str,
+    carry: Carry,
+    hang: Hang<'_>,
+) {
     let fig_id = format!("fig-{}", pic.bin_id);
     let w_mm = hwpunit_to_mm(pic.width_hwpu);
     let h_mm = hwpunit_to_mm(pic.height_hwpu);
@@ -963,9 +1040,26 @@ fn emit_figure(pic: &PictureControl, caption_text: Option<&str>, out: &mut Strin
     if caption_text.is_some() {
         header.push_str(&format!(",caption_ref=cap-{fig_id}"));
     }
+    header.push_str(&hang.attr());
+    if carry.xml && !pic.shell.is_empty() {
+        let key = crate::xml_parts::key(&crate::xml_parts::join(&pic.shell));
+        header.push_str(&format!(",xml={key}"));
+    }
     header.push(']');
     line(out, &header);
-    if let Some(cap) = caption_text {
+    if !pic.caption.is_empty() {
+        // The running number is a field, so the text doesn't show it.
+        let number = pic
+            .caption
+            .iter()
+            .flat_map(|p| &p.inline_xml)
+            .find_map(|x| x.xml.split_once("<hp:autoNum num=\"")?.1.split('"').next())
+            .map(|n| format!(",number={n}"))
+            .unwrap_or_default();
+        line(out, &format!("CAPTION[id=cap-{fig_id},for={fig_id},body=1{number}]"));
+        emit_inner_paragraphs(doc, &pic.caption, out, llm, &format!("{path}-cap"), carry);
+        line(out, &format!("END CAPTION[cap-{fig_id}]"));
+    } else if let Some(cap) = caption_text {
         let cleaned = super::markdown::clean_text(cap);
         let stripped =
             super::markdown::strip_caption_label_prefix(&cleaned).trim();
@@ -975,7 +1069,7 @@ fn emit_figure(pic: &PictureControl, caption_text: Option<&str>, out: &mut Strin
     out.push('\n');
 }
 
-fn hwpunit_to_mm(hwpu: u32) -> u32 {
+pub(crate) fn hwpunit_to_mm(hwpu: u32) -> u32 {
     ((hwpu as f64) * 25.4 / 7200.0).round() as u32
 }
 
@@ -1158,6 +1252,7 @@ mod tests {
                         bin_id: 3,
                         width_hwpu: 7200,
                         height_hwpu: 3600,
+                        ..Default::default()
                     }),
                     caption_text: Some("그림 \u{FFFC}. 시스템 도식".into()),
                 }],
@@ -1184,6 +1279,7 @@ mod tests {
                 controls: vec![Control {
                     kind: ControlKind::Picture(PictureControl {
                         bin_id: 1, width_hwpu: 0, height_hwpu: 0,
+                        ..Default::default()
                     }),
                     caption_text: None,
                 }],
@@ -1338,6 +1434,7 @@ mod tests {
                             bin_id: 1,
                             width_hwpu: 0,
                             height_hwpu: 0,
+                            ..Default::default()
                         }),
                         caption_text: None,
                     }],

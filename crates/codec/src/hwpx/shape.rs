@@ -140,6 +140,64 @@ pub(crate) fn shell_from_hwp5(records: &[Record], bodies: usize) -> Vec<String> 
     shell
 }
 
+/// Rewrite attribute `name` of the first `<tag>` in the shell. `None`
+/// from `value` leaves it alone.
+pub(crate) fn set_attr(
+    shell: &mut [String],
+    tag: &str,
+    name: &str,
+    value: impl Fn(&str) -> Option<String>,
+) {
+    let (open, key) = (format!("<{tag} "), format!(" {name}=\""));
+    for part in shell {
+        let Some(at) = part.find(&open) else { continue };
+        let end = part[at..].find('>').map_or(part.len(), |i| at + i);
+        let Some(from) = part[at..end].find(&key).map(|i| at + i + key.len()) else { return };
+        let Some(to) = part[from..end].find('"').map(|i| from + i) else { return };
+        if let Some(new) = value(&part[from..to]) {
+            part.replace_range(from..to, &new);
+        }
+        return;
+    }
+}
+
+/// Give a picture another size on the page. Crop and corners count in
+/// the image's own units and stay; its scaling takes up the change.
+pub(crate) fn resize_picture(shell: &mut [String], from: (u32, u32), to: (u32, u32)) {
+    for tag in ["hp:curSz", "hp:sz"] {
+        set_attr(shell, tag, "width", |_| Some(to.0.max(1).to_string()));
+        set_attr(shell, tag, "height", |_| Some(to.1.max(1).to_string()));
+    }
+    for (scale, center, from, to) in [("e1", "centerX", from.0, to.0), ("e5", "centerY", from.1, to.1)] {
+        let ratio = f64::from(to.max(1)) / f64::from(from.max(1));
+        set_attr(shell, "hc:scaMatrix", scale, |v| Some(format!("{:.6}", v.parse::<f64>().ok()? * ratio)));
+        set_attr(shell, "hp:rotationInfo", center, |v| {
+            Some(((v.parse::<f64>().ok()? * ratio).round() as i64).to_string())
+        });
+    }
+}
+
+/// Split a picture without a caption where its caption goes.
+pub(crate) fn open_caption(shell: &mut Vec<String>, width: u32) {
+    let Some(first) = shell.first_mut() else { return };
+    let Some(at) = first
+        .find("<hp:outMargin")
+        .and_then(|i| first[i..].find("/>").map(|end| i + end + 2))
+    else {
+        return;
+    };
+    let rest = first.split_off(at);
+    first.push_str(&format!(
+        concat!(
+            r#"<hp:caption side="BOTTOM" fullSz="0" width="8504" gap="850" lastWidth="{}">"#,
+            r#"<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP" {}"#,
+        ),
+        width.max(1),
+        SUB_LIST_TAIL,
+    ));
+    shell.insert(1, format!("</hp:subList></hp:caption>{rest}"));
+}
+
 struct TextFrame {
     property: u32,
     margin: [u16; 4],

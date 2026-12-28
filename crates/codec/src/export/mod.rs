@@ -9,3 +9,5 @@ pub mod assets;
 pub mod markdown;
 pub mod markdown_llm;
 pub mod pages;
+
+pub(crate) use markdown_llm::hwpunit_to_mm;

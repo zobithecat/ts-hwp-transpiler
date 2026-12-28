@@ -373,7 +373,8 @@ fn a_table_stays_in_the_line_it_is_anchored_in() {
     let doc = load("employment-certificate.hwp");
     for editable in [false, true] {
         let md = to_llm(&doc, editable);
-        assert_eq!(md.matches(",inline=1,").count(), 1);
+        // This one, and one with blanks after it.
+        assert_eq!(md.matches(",inline=1,").count(), 2);
         let xml = section_xml(&md);
         let p = enclosing_paragraph(&xml, date);
         let table = p.find("<hp:tbl").expect("table in the paragraph");
@@ -382,7 +383,7 @@ fn a_table_stays_in_the_line_it_is_anchored_in() {
 
         // The same from HWPX, and after an edit to that very line.
         let again = to_llm(&restore(&md), editable);
-        assert_eq!(again.matches(",inline=1,").count(), 1);
+        assert_eq!(again.matches(",inline=1,").count(), 2);
         let edited = section_xml(&again.replace(date, "2027년 1월 4일"));
         assert!(enclosing_paragraph(&edited, "2027년 1월 4일").contains("임용권자"));
     }

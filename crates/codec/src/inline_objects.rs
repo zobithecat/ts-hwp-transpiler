@@ -1,4 +1,4 @@
-//! Tables, equations and text boxes: where they sit in a paragraph, and
+//! Tables, pictures, equations and text boxes: where they sit in a paragraph, and
 //! the small text codecs the Markdown carrier needs for them.
 //!
 //! An equation is part of the sentence it is typed in, so its position
@@ -21,14 +21,14 @@ pub(crate) fn is_inline_object(c: &Control) -> bool {
 
 /// Whether a U+FFFC in the text stands for this control.
 pub(crate) fn is_marked(c: &Control) -> bool {
-    is_inline_object(c) || matches!(c.kind, ControlKind::Table(_))
+    !matches!(c.kind, ControlKind::Unknown { .. })
 }
 
 /// `(control index, UTF-16 offset in para.text)` for every table,
-/// equation and text box, in text order.
+/// picture, equation and text box, in text order.
 ///
 /// HWP5 paragraphs carry a mark for *every* control, and the raw
-/// PARA_TEXT says which is which. Elsewhere only these three are
+/// PARA_TEXT says which is which. Elsewhere only these are
 /// marked, so the k-th mark belongs to the k-th of them; one whose
 /// mark was edited away goes to the end of the paragraph.
 pub(crate) fn offsets(para: &Paragraph) -> Vec<(usize, u32)> {
@@ -60,22 +60,55 @@ pub(crate) fn offsets(para: &Paragraph) -> Vec<(usize, u32)> {
         .collect()
 }
 
+/// Visit every paragraph of a list, nested ones included.
+pub(crate) fn walk<'a>(paragraphs: &'a [Paragraph], visit: &mut impl FnMut(&'a Paragraph)) {
+    for p in paragraphs {
+        visit(p);
+        for list in p.controls.iter().flat_map(|c| c.kind.paragraph_lists()) {
+            walk(list, visit);
+        }
+    }
+}
+
+pub(crate) fn walk_mut(paragraphs: &mut [Paragraph], visit: &mut impl FnMut(&mut Paragraph)) {
+    for p in paragraphs {
+        visit(p);
+        for list in p.controls.iter_mut().flat_map(|c| c.kind.paragraph_lists_mut()) {
+            walk_mut(list, visit);
+        }
+    }
+}
+
 /// Equations and text boxes in a paragraph list, nested ones included.
 pub(crate) fn count(paragraphs: &[Paragraph]) -> usize {
     let mut n = 0;
-    for p in paragraphs {
-        for c in &p.controls {
-            n += is_inline_object(c) as usize;
-            match &c.kind {
-                ControlKind::Table(t) => {
-                    n += t.cells.iter().map(|c| count(&c.paragraphs)).sum::<usize>()
-                }
-                ControlKind::TextBox(b) => n += b.bodies.iter().map(|b| count(b)).sum::<usize>(),
-                _ => {}
-            }
+    walk(paragraphs, &mut |p| n += p.controls.iter().filter(|c| is_inline_object(c)).count());
+    n
+}
+
+/// Pictures with a caption of their own paragraphs.
+pub(crate) fn count_captions(paragraphs: &[Paragraph]) -> usize {
+    let captioned = |c: &&Control| matches!(&c.kind, ControlKind::Picture(p) if !p.caption.is_empty());
+    let mut n = 0;
+    walk(paragraphs, &mut |p| n += p.controls.iter().filter(captioned).count());
+    n
+}
+
+/// A caption as one line, in the form the HWP5 reader gives it: U+FFFC
+/// where the running number goes.
+pub(crate) fn caption_text(caption: &[Paragraph]) -> Option<String> {
+    let mut lines = Vec::new();
+    for p in caption {
+        let mut line: Vec<u16> = p.text.encode_utf16().collect();
+        for x in p.inline_xml.iter().rev().filter(|x| x.xml.contains("<hp:autoNum ")) {
+            line.insert((x.at as usize).min(line.len()), MARK as u16);
+        }
+        let line = String::from_utf16_lossy(&line).trim().replace('\n', " ");
+        if !line.is_empty() {
+            lines.push(line);
         }
     }
-    n
+    (!lines.is_empty()).then(|| lines.join(" "))
 }
 
 pub(crate) fn layout_attr(l: &ObjectLayout) -> String {

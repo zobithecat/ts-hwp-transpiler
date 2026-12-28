@@ -1462,6 +1462,7 @@ mod tests {
                         bin_id: 1,
                         width_hwpu: 7200,
                         height_hwpu: 3600,
+                        ..Default::default()
                     }),
                     caption_text: Some("그림 \u{FFFC}. 시스템 도식".into()),
                 }],
@@ -1496,6 +1497,7 @@ mod tests {
                         bin_id: 1,
                         width_hwpu: 0,
                         height_hwpu: 0,
+                        ..Default::default()
                     }),
                     caption_text: Some("그림 \u{FFFC}. 설명".into()),
                 }],
@@ -1531,6 +1533,7 @@ mod tests {
                         bin_id: 1,
                         width_hwpu: 7200,
                         height_hwpu: 3600,
+                        ..Default::default()
                     }),
                     caption_text: None,
                 }],

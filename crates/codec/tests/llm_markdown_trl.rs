@@ -84,7 +84,8 @@ fn trl_llm_output_has_globally_unique_ids() {
     for pair in lines.windows(2).filter(|p| p[0].contains('\u{FFFC}')) {
         let object = pair[1].starts_with("EQUATION[")
             || pair[1].starts_with("TEXTBOX[")
-            || (pair[1].starts_with("TABLE[") && pair[1].contains(",inline=1"));
+            || (["TABLE[", "FIGURE["].iter().any(|r| pair[1].starts_with(r))
+                && pair[1].contains(",inline=1"));
         assert!(object, "raw FFFC must not leak into LLM output: {}", pair[0]);
     }
 }
