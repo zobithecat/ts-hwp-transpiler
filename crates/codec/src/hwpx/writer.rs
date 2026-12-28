@@ -23,9 +23,10 @@
 //!   * Pictures / equations in paragraph controls don't emit back
 //!     into the XML; they still exist in the IR and would need their
 //!     own serialisers to reach the output.
-//!   * New sections beyond what the reader saw aren't referenced from
-//!     `Contents/content.hpf` (which stays verbatim); viewers may
-//!     ignore the extras.
+//!
+//! `Contents/content.hpf` and the header's `secCnt` are reconciled with
+//! the sections actually written: a viewer opens only what the manifest
+//! and spine name, so an unlisted section vanishes from the document.
 
 use hwp_transpiler_core::ir::{
     BinaryEntry, ControlKind, IrDocument, IrError, Paragraph, Writer,
@@ -130,6 +131,7 @@ impl Writer for HwpxWriter {
                 // input — better to ship an unmutated header than a
                 // corrupted one.
                 let rewritten = rewrite_header_xml(bytes, doc).unwrap_or_else(|_| bytes.clone());
+                let rewritten = sync_section_count(rewritten, doc.sections.len());
                 zip.add_part(name, &rewritten)?;
                 continue;
             }
@@ -141,6 +143,7 @@ impl Writer for HwpxWriter {
                 // entry shows the picture as broken even when the
                 // bytes are present in the archive.
                 let rewritten = inject_bin_data_into_manifest(bytes, doc);
+                let rewritten = sync_section_manifest(rewritten, doc.sections.len());
                 zip.add_part(name, &rewritten)?;
                 continue;
             }
@@ -325,6 +328,113 @@ fn inject_bin_data_into_manifest(content_hpf: &[u8], doc: &IrDocument) -> Vec<u8
     out.into_bytes()
 }
 
+/// Make the manifest and spine name exactly the `count` sections in the
+/// archive. The skeleton lists `section0` only, and a source manifest
+/// lists what the source had; either way an extra section is written
+/// but never opened, and a dropped one leaves a dangling reference.
+/// Returns the input untouched when it already agrees.
+fn sync_section_manifest(content_hpf: Vec<u8>, count: usize) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(&content_hpf) else {
+        return content_hpf;
+    };
+    let mut out = text.to_string();
+    let mut present = vec![false; count];
+    // Item ids needn't equal the file stem, and the spine refers to ids.
+    let mut ids: Vec<String> = (0..count).map(|i| format!("section{i}")).collect();
+    let mut at = 0;
+    while let Some((start, end)) = next_element(&out, "<opf:item ", at) {
+        let tag = &out[start..end];
+        let index = attr_value(tag, "href")
+            .and_then(|h| h.strip_prefix("Contents/section"))
+            .and_then(|h| h.strip_suffix(".xml"))
+            .and_then(|n| n.parse::<usize>().ok());
+        let id = attr_value(tag, "id").unwrap_or_default().to_string();
+        at = end;
+        match index {
+            Some(i) if i < count => {
+                present[i] = true;
+                ids[i] = id;
+            }
+            Some(_) => {
+                out.replace_range(start..end, "");
+                at = start;
+                let mut from = 0;
+                while let Some((s, e)) = next_element(&out, "<opf:itemref ", from) {
+                    if attr_value(&out[s..e], "idref") == Some(id.as_str()) {
+                        out.replace_range(s..e, "");
+                        at -= if s < at { e - s } else { 0 };
+                        from = s;
+                    } else {
+                        from = e;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    for (i, id) in ids.iter().enumerate() {
+        if !present[i] {
+            let item = format!(
+                r#"<opf:item id="{id}" href="Contents/section{i}.xml" media-type="application/xml"/>"#
+            );
+            // After the previous section, so the list stays in order.
+            let prev = i.checked_sub(1).and_then(|p| {
+                let href = format!(r#"href="Contents/section{p}.xml""#);
+                let h = out.find(&href)?;
+                Some(h + out[h..].find("/>")? + 2)
+            });
+            match prev.or_else(|| out.find("</opf:manifest>")) {
+                Some(pos) => out.insert_str(pos, &item),
+                None => return content_hpf,
+            }
+        }
+        if !out.contains(&format!(r#"idref="{id}""#)) {
+            let itemref = format!(r#"<opf:itemref idref="{id}" linear="yes"/>"#);
+            match out.find("</opf:spine>") {
+                Some(pos) => out.insert_str(pos, &itemref),
+                None => return content_hpf,
+            }
+        }
+    }
+    out.into_bytes()
+}
+
+/// Byte range of the next self-closing element opening with `open`.
+fn next_element(text: &str, open: &str, from: usize) -> Option<(usize, usize)> {
+    let start = from + text[from..].find(open)?;
+    let end = start + text[start..].find("/>")? + 2;
+    Some((start, end))
+}
+
+fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!(" {name}=\"");
+    let start = tag.find(&open)? + open.len();
+    let len = tag[start..].find('"')?;
+    Some(&tag[start..start + len])
+}
+
+/// Set the header root's `secCnt` to the number of sections written.
+fn sync_section_count(header: Vec<u8>, count: usize) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(&header) else {
+        return header;
+    };
+    let Some(root) = text.find("<hh:head") else {
+        return header;
+    };
+    let Some(root_len) = text[root..].find('>') else {
+        return header;
+    };
+    let Some(old) = attr_value(&text[root..root + root_len], "secCnt") else {
+        return header;
+    };
+    if old == count.to_string() {
+        return header;
+    }
+    let from = format!(r#" secCnt="{old}""#);
+    let to = format!(r#" secCnt="{count}""#);
+    text.replacen(&from, &to, 1).into_bytes()
+}
+
 /// Hancom-flavoured mime lookup. `.jpg` / `.jpeg` collapse to
 /// `image/jpg` (matching Hancom-authored manifests), other
 /// extensions use the standard mime.
@@ -443,6 +553,24 @@ mod tests {
                 .map(|p| &p.text)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn section_manifest_follows_the_sections() {
+        let hpf = concat!(
+            r#"<opf:manifest><opf:item id="header" href="Contents/header.xml" media-type="application/xml"/>"#,
+            r#"<opf:item id="body" href="Contents/section0.xml" media-type="application/xml"/>"#,
+            r#"<opf:item id="settings" href="settings.xml" media-type="application/xml"/></opf:manifest>"#,
+            r#"<opf:spine><opf:itemref idref="header" linear="yes"/><opf:itemref idref="body" linear="yes"/></opf:spine>"#,
+        );
+        let sync = |s: &str, n| String::from_utf8(sync_section_manifest(s.into(), n)).unwrap();
+        assert_eq!(sync(hpf, 1), hpf, "already right: untouched");
+        let three = sync(hpf, 3);
+        let at = |s: &str| three.find(s).unwrap_or_else(|| panic!("{s} missing in {three}"));
+        assert!(at("section0.xml") < at("section1.xml") && at("section1.xml") < at("section2.xml"));
+        assert!(at(r#"idref="body""#) < at(r#"idref="section1""#));
+        assert!(at(r#"idref="section1""#) < at(r#"idref="section2""#));
+        assert_eq!(sync(&three, 1), hpf, "dropped sections leave no reference");
     }
 
     #[test]
