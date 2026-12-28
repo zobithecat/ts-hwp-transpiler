@@ -19,7 +19,7 @@
 //!
 //! Out of scope (surfaced as no-ops, keep data flowing):
 //!   * Character / paragraph styles (`charPrIDRef`, `paraPrIDRef`)
-//!   * Pictures, equations, shapes, controls
+//!   * Shapes without text, field and note controls
 //!   * Line-segment arrays, headers/footers, footnotes
 //!   * Tracked-change markers
 //!
@@ -29,11 +29,11 @@
 use std::io::BufRead;
 
 use hwp_transpiler_core::ir::{
-    CharShapeRun, Control, ControlKind, IrError, Paragraph, PictureControl, Section,
-    SectionProperties, TableCell, TableControl,
+    body::ObjectLayout, CharShapeRun, Control, ControlKind, EquationControl, IrError, Paragraph,
+    PictureControl, Section, SectionProperties, TableCell, TableControl, TextBoxControl,
 };
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::{Reader, Writer};
 
 /// Entry point. Parses the entire section XML and returns a populated
 /// `Section`. Page dimensions land in `section.properties` if the XML
@@ -229,6 +229,26 @@ fn parse_run<R: BufRead>(
                         caption_text: None,
                     });
                 }
+                // These two sit in the sentence, so they also leave a
+                // mark in the text saying where.
+                "equation" => {
+                    let equation = parse_equation(reader, &e)?;
+                    para.text.push(crate::inline_objects::MARK);
+                    para.controls.push(Control {
+                        kind: ControlKind::Equation(equation),
+                        caption_text: None,
+                    });
+                }
+                "rect" | "ellipse" | "arc" | "polygon" | "curve" | "line" | "connectLine"
+                | "container" => {
+                    if let Some(text_box) = parse_text_box(reader, &e)? {
+                        para.text.push(crate::inline_objects::MARK);
+                        para.controls.push(Control {
+                            kind: ControlKind::TextBox(text_box),
+                            caption_text: None,
+                        });
+                    }
+                }
                 "secPr" => {
                     let props = parse_sec_pr(reader)?;
                     if section_props.page_width_hwpu == 0 {
@@ -252,6 +272,153 @@ fn parse_run<R: BufRead>(
         buf.clear();
     }
     Ok(())
+}
+
+/// Object header attributes every placed element shares.
+fn object_layout(start: &BytesStart) -> ObjectLayout {
+    ObjectLayout {
+        z_order: i32_attr(start, "zOrder").unwrap_or(0),
+        attribute: index_of(start, "textWrap", &["SQUARE", "TOP_AND_BOTTOM", "BEHIND_TEXT", "IN_FRONT_OF_TEXT"]) << 21
+            | index_of(start, "textFlow", &["BOTH_SIDES", "LEFT_ONLY", "RIGHT_ONLY", "LARGEST_ONLY"]) << 24,
+        ..Default::default()
+    }
+}
+
+/// Fold an `<hp:sz>` / `<hp:pos>` / `<hp:outMargin>` child into the
+/// layout. Any other element is ignored.
+fn read_placement(e: &BytesStart, layout: &mut ObjectLayout) {
+    match local_name(e) {
+        "sz" => {
+            layout.width = u32_attr(e, "width").unwrap_or(0);
+            layout.height = u32_attr(e, "height").unwrap_or(0);
+        }
+        "pos" => {
+            let bit = |name: &str, at: u32| (u32_attr(e, name).unwrap_or(0) & 1) << at;
+            layout.attribute |= bit("treatAsChar", 0)
+                | bit("affectLSpacing", 2)
+                | bit("flowWithText", 13)
+                | bit("allowOverlap", 14)
+                | index_of(e, "vertRelTo", &["PAPER", "PAGE", "PARA"]) << 3
+                | index_of(e, "vertAlign", &["TOP", "CENTER", "BOTTOM", "INSIDE", "OUTSIDE"]) << 5
+                | index_of(e, "horzRelTo", &["PAPER", "PAGE", "COLUMN", "PARA"]) << 8
+                | index_of(e, "horzAlign", &["LEFT", "CENTER", "RIGHT", "INSIDE", "OUTSIDE"]) << 10;
+            layout.vert_offset = i32_attr(e, "vertOffset").unwrap_or(0);
+            layout.horz_offset = i32_attr(e, "horzOffset").unwrap_or(0);
+        }
+        "outMargin" => {
+            layout.out_margin = [
+                u32_attr(e, "left").unwrap_or(0) as u16,
+                u32_attr(e, "right").unwrap_or(0) as u16,
+                u32_attr(e, "top").unwrap_or(0) as u16,
+                u32_attr(e, "bottom").unwrap_or(0) as u16,
+            ];
+        }
+        _ => {}
+    }
+}
+
+/// Parse one `<hp:equation>` up to its close.
+fn parse_equation<R: BufRead>(
+    reader: &mut Reader<R>,
+    start: &BytesStart,
+) -> Result<EquationControl, IrError> {
+    let text = |name: &str| {
+        start
+            .attributes()
+            .flatten()
+            .find(|a| a.key.as_ref() == name.as_bytes())
+            .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+            .filter(|v| !v.is_empty())
+    };
+    let color = text("textColor")
+        .and_then(|v| u32::from_str_radix(v.strip_prefix('#')?, 16).ok())
+        .map_or(0, |rgb| (rgb & 0xFF) << 16 | rgb & 0xFF00 | rgb >> 16 & 0xFF);
+    let mut eq = EquationControl {
+        font: text("font"),
+        size_hwpu: i32_attr(start, "baseUnit").unwrap_or(0),
+        baseline: i32_attr(start, "baseLine").unwrap_or(0),
+        version: text("version"),
+        line_mode: text("lineMode").as_deref() == Some("LINE"),
+        color,
+        ..EquationControl::default()
+    };
+    let mut layout = object_layout(start);
+    let mut has_pos = false;
+    let mut buf = Vec::new();
+    loop {
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| xml_err("equation", e))?
+        {
+            Event::End(e) if local_name_bytes(e.name().as_ref()) == "equation" => break,
+            Event::Start(e) if local_name(&e) == "script" => {
+                eq.script = read_text_content(reader, b"script")?;
+            }
+            Event::Start(e) => skip_until_close(reader, e.name().as_ref())?,
+            Event::Empty(e) => {
+                has_pos |= local_name(&e) == "pos";
+                read_placement(&e, &mut layout);
+            }
+            Event::Eof => {
+                return Err(IrError::Invalid(
+                    "unexpected EOF inside <hp:equation>".into(),
+                ));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    eq.layout = has_pos.then_some(layout);
+    Ok(eq)
+}
+
+/// Read a shape element. Its paragraphs (every `<hp:subList>`, so a
+/// caption's too) are parsed; the XML around them is copied as is into
+/// the shell. `None` for a shape with no text in it.
+fn parse_text_box<R: BufRead>(
+    reader: &mut Reader<R>,
+    start: &BytesStart,
+) -> Result<Option<TextBoxControl>, IrError> {
+    let fail = |e: std::io::Error| IrError::Invalid(format!("hwpx xml (shape): {e}"));
+    let mut text_box = TextBoxControl::default();
+    let mut part = Writer::new(Vec::new());
+    let write = |w: &mut Writer<Vec<u8>>, e: Event| {
+        w.write_event(e).map_err(|e| IrError::Invalid(format!("hwpx xml (shape): {e}")))
+    };
+    let take = |w: &mut Writer<Vec<u8>>| {
+        String::from_utf8(std::mem::take(w.get_mut())).map_err(|e| {
+            fail(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })
+    };
+    write(&mut part, Event::Start(start.borrow()))?;
+    let mut depth = 1;
+    let mut buf = Vec::new();
+    while depth > 0 {
+        let event = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| xml_err("shape", e))?;
+        match &event {
+            Event::Start(e) if local_name(e) == "subList" => {
+                let close = BytesEnd::new(String::from_utf8_lossy(e.name().as_ref()).into_owned());
+                write(&mut part, event.borrow())?;
+                text_box.shell.push(take(&mut part)?);
+                text_box.bodies.push(parse_sub_list(reader)?);
+                write(&mut part, Event::End(close))?;
+                buf.clear();
+                continue;
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            Event::Eof => {
+                return Err(IrError::Invalid("unexpected EOF inside a shape".into()));
+            }
+            _ => {}
+        }
+        write(&mut part, event)?;
+        buf.clear();
+    }
+    text_box.shell.push(take(&mut part)?);
+    Ok((!text_box.bodies.is_empty()).then_some(text_box))
 }
 
 /// Parse one `<hp:pic>` element into a `PictureControl`. HWPX pins
@@ -378,12 +545,7 @@ fn parse_table<R: BufRead>(
         Some("TABLE") => 1,
         _ => 0,
     } | (u32_attr(start, "repeatHeader").unwrap_or(0) & 1) << 2;
-    let mut layout = hwp_transpiler_core::ir::body::ObjectLayout {
-        z_order: i32_attr(start, "zOrder").unwrap_or(0),
-        attribute: index_of(start, "textWrap", &["SQUARE", "TOP_AND_BOTTOM", "BEHIND_TEXT", "IN_FRONT_OF_TEXT"]) << 21
-            | index_of(start, "textFlow", &["BOTH_SIDES", "LEFT_ONLY", "RIGHT_ONLY", "LARGEST_ONLY"]) << 24,
-        ..Default::default()
-    };
+    let mut layout = object_layout(start);
     let mut has_pos = false;
 
     let mut buf = Vec::new();
@@ -413,33 +575,11 @@ fn parse_table<R: BufRead>(
                     u32_attr(&e, "bottom").unwrap_or(0) as i16,
                 ];
             }
-            Event::Empty(e) if local_name(&e) == "sz" => {
-                layout.width = u32_attr(&e, "width").unwrap_or(0);
-                layout.height = u32_attr(&e, "height").unwrap_or(0);
+            Event::Empty(e) => {
+                has_pos |= local_name(&e) == "pos";
+                read_placement(&e, &mut layout);
             }
-            Event::Empty(e) if local_name(&e) == "pos" => {
-                has_pos = true;
-                let bit = |name: &str, at: u32| (u32_attr(&e, name).unwrap_or(0) & 1) << at;
-                layout.attribute |= bit("treatAsChar", 0)
-                    | bit("affectLSpacing", 2)
-                    | bit("flowWithText", 13)
-                    | bit("allowOverlap", 14)
-                    | index_of(&e, "vertRelTo", &["PAPER", "PAGE", "PARA"]) << 3
-                    | index_of(&e, "vertAlign", &["TOP", "CENTER", "BOTTOM", "INSIDE", "OUTSIDE"]) << 5
-                    | index_of(&e, "horzRelTo", &["PAPER", "PAGE", "COLUMN", "PARA"]) << 8
-                    | index_of(&e, "horzAlign", &["LEFT", "CENTER", "RIGHT", "INSIDE", "OUTSIDE"]) << 10;
-                layout.vert_offset = i32_attr(&e, "vertOffset").unwrap_or(0);
-                layout.horz_offset = i32_attr(&e, "horzOffset").unwrap_or(0);
-            }
-            Event::Empty(e) if local_name(&e) == "outMargin" => {
-                layout.out_margin = [
-                    u32_attr(&e, "left").unwrap_or(0) as u16,
-                    u32_attr(&e, "right").unwrap_or(0) as u16,
-                    u32_attr(&e, "top").unwrap_or(0) as u16,
-                    u32_attr(&e, "bottom").unwrap_or(0) as u16,
-                ];
-            }
-            Event::Empty(_) | Event::Text(_) | Event::CData(_) => {}
+             Event::Text(_) | Event::CData(_) => {}
             Event::Eof => {
                 return Err(IrError::Invalid(
                     "unexpected EOF inside <hp:tbl>".into(),
@@ -527,7 +667,8 @@ fn parse_cell<R: BufRead>(
                             Some("BOTTOM") => 2,
                             _ => 1,
                         } << 5;
-                    parse_cell_paragraphs(reader, &mut cell)?
+                    cell.paragraphs.extend(parse_sub_list(reader)?);
+                    cell.para_count = cell.paragraphs.len() as i32;
                 }
                 _ => skip_until_close(reader, e.name().as_ref())?,
             },
@@ -567,10 +708,10 @@ fn parse_cell<R: BufRead>(
     Ok(cell)
 }
 
-fn parse_cell_paragraphs<R: BufRead>(
-    reader: &mut Reader<R>,
-    cell: &mut TableCell,
-) -> Result<(), IrError> {
+/// Paragraphs of a `<hp:subList>` (table cell, text box) up to its
+/// close.
+fn parse_sub_list<R: BufRead>(reader: &mut Reader<R>) -> Result<Vec<Paragraph>, IrError> {
+    let mut paragraphs = Vec::new();
     let mut buf = Vec::new();
     // Cells never carry `<hp:secPr>` in practice; give parse_paragraph
     // a throwaway slot so its signature is satisfied.
@@ -584,7 +725,7 @@ fn parse_cell_paragraphs<R: BufRead>(
             Event::Start(e) => match local_name(&e) {
                 "p" => {
                     let para = parse_paragraph(reader, &e, &mut scratch)?;
-                    cell.paragraphs.push(para);
+                    paragraphs.push(para);
                 }
                 _ => skip_until_close(reader, e.name().as_ref())?,
             },
@@ -598,8 +739,7 @@ fn parse_cell_paragraphs<R: BufRead>(
         }
         buf.clear();
     }
-    cell.para_count = cell.paragraphs.len() as i32;
-    Ok(())
+    Ok(paragraphs)
 }
 
 /// Extract page dimensions + margins from a `<hp:secPr>` body. The

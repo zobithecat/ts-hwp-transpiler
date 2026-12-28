@@ -22,19 +22,21 @@
 //! direct entrypoint; `markdown::from_markdown` auto-detects via the
 //! leading `SECTION[id=` sigil and routes here.
 //!
-//! Phase-1 scope of this slice: `SECTION`, `PARAGRAPH`, `TABLE`,
-//! `CELL`, `TEXT`, and `END TABLE` records. Figure / caption /
-//! equation records aren't yet decoded — they fall through as
-//! ignored lines, which is graceful but lossy.
+//! `EQUATION` and `TEXTBOX` records attach to the paragraph before
+//! them; a U+FFFC in its text says where. Caption records aren't
+//! decoded yet — they fall through as ignored lines, which is graceful
+//! but lossy. So does `LATEX`, a rendering of the `SCRIPT` lines that
+//! hold the equation itself.
 
 use std::collections::HashMap;
 
 use hwp_transpiler_core::ir::{
-    CharShapeRun, Control, ControlKind, IrDocument, IrError, LineSegment, Paragraph,
-    ParagraphHeader, PictureControl, Section, TableCell, TableControl,
+    CharShapeRun, Control, ControlKind, EquationControl, IrDocument, IrError, LineSegment,
+    Paragraph, ParagraphHeader, PictureControl, Section, TableCell, TableControl, TextBoxControl,
 };
 
 use crate::asset_pipeline::decode_data_uri_to_binary_entry;
+use crate::inline_objects::{decode_shell, parse_layout_attr};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -103,6 +105,10 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
     // without this record every paragraph collapses to default
     // `paraPrIDRef="0"` after round-trip.
     let mut pending_doc_info = false;
+    // `Some(n)` right after an EQUATION record: n SCRIPT lines read.
+    let mut script_lines: Option<usize> = None;
+    // The export says it lists equations and text boxes (`objects=`).
+    let mut objects_listed = false;
 
     for line in src.lines() {
         let trimmed = line.trim();
@@ -199,6 +205,71 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             continue;
         }
 
+        if trimmed == "SCRIPT:" || trimmed.starts_with("SCRIPT: ") {
+            if let Some(n) = &mut script_lines {
+                let equation = last_paragraph(&mut state, &mut current)
+                    .controls
+                    .last_mut()
+                    .map(|c| &mut c.kind);
+                if let Some(ControlKind::Equation(eq)) = equation {
+                    if *n > 0 {
+                        eq.script.push('\n');
+                    }
+                    eq.script.push_str(trimmed.strip_prefix("SCRIPT: ").unwrap_or(""));
+                    *n += 1;
+                }
+            }
+            continue;
+        }
+        script_lines = None;
+
+        if trimmed.starts_with("EQUATION[") {
+            let attrs = parse_attrs(trimmed);
+            let eq = EquationControl {
+                script: String::new(),
+                font: attrs.0.get("font").cloned(),
+                size_hwpu: attrs.get_int("size_hwpu").unwrap_or(0) as i32,
+                layout: attrs.0.get("layout").and_then(|v| parse_layout_attr(v)),
+                baseline: attrs.get_int("base").unwrap_or(0) as i32,
+                color: attrs.get_int("color").unwrap_or(0) as u32,
+                version: attrs.0.get("version").cloned(),
+                line_mode: attrs.get_int("line").unwrap_or(0) != 0,
+            };
+            last_paragraph(&mut state, &mut current).controls.push(Control {
+                kind: ControlKind::Equation(eq),
+                caption_text: None,
+            });
+            script_lines = Some(0);
+            continue;
+        }
+
+        if trimmed.starts_with("TEXTBOX[") {
+            // Settle the paragraph the box hangs in, then collect the
+            // box like a table of one cell per text body.
+            last_paragraph(&mut state, &mut current);
+            let attrs = parse_attrs(trimmed);
+            let builder = LlmTableBuilder {
+                shell: Some(attrs.0.get("shell").and_then(|v| decode_shell(v)).unwrap_or_default()),
+                pending: Some(PendingCell::default()),
+                ..LlmTableBuilder::default()
+            };
+            match &mut state {
+                State::InTable(stack) => stack.push(builder),
+                _ => state = State::InTable(vec![builder]),
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("TEXTBOX_BODY[") {
+            if let State::InTable(stack) = &mut state {
+                if let Some(builder) = stack.last_mut().filter(|b| b.shell.is_some()) {
+                    builder.flush_pending();
+                    builder.pending = Some(PendingCell::default());
+                }
+            }
+            continue;
+        }
+
         if trimmed.starts_with("SECTION[") {
             // Flush prior pending state into the current section,
             // then push it (but only if it actually carries
@@ -212,6 +283,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             } else {
                 current = Section::default();
             }
+            objects_listed |= parse_attrs(trimmed).0.contains_key("objects");
             // `sec_pr=<base64>` restores the source `<hp:secPr>`
             // verbatim so rebuilt sections keep the original page
             // geometry (margins decide body width → line wrapping).
@@ -283,18 +355,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             builder.cell_spacing = attrs.get_int("cell_spacing").unwrap_or(0) as i16;
             builder.attribute = attrs.get_int("attr").unwrap_or(0) as u32;
             if let Some(v) = attrs.0.get("layout") {
-                let n: Vec<i64> = v.split(':').filter_map(|s| s.trim().parse().ok()).collect();
-                if n.len() == 10 {
-                    builder.layout = Some(hwp_transpiler_core::ir::body::ObjectLayout {
-                        attribute: n[0] as u32,
-                        vert_offset: n[1] as i32,
-                        horz_offset: n[2] as i32,
-                        width: n[3] as u32,
-                        height: n[4] as u32,
-                        z_order: n[5] as i32,
-                        out_margin: [n[6] as u16, n[7] as u16, n[8] as u16, n[9] as u16],
-                    });
-                }
+                builder.layout = parse_layout_attr(v);
             }
             if let State::InTable(stack) = &mut state {
                 // Nested table — the exporter emits these inside the
@@ -328,16 +389,11 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             continue;
         }
 
-        if trimmed.starts_with("END TABLE") {
+        if trimmed.starts_with("END TABLE") || trimmed.starts_with("END TEXTBOX") {
             if let State::InTable(stack) = &mut state {
                 if let Some(builder) = stack.pop() {
-                    let anchor = builder.anchor;
-                    let table = builder.finish();
-                    let wrapper = table_wrapper(table, anchor);
-                    if let Some(parent) = stack.last_mut() {
-                        parent.attach_paragraph(wrapper);
-                    } else {
-                        current.paragraphs.push(wrapper);
+                    close_builder(builder, stack.last_mut(), &mut current);
+                    if stack.is_empty() {
                         state = State::Idle;
                     }
                 }
@@ -497,8 +553,8 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             }
             continue;
         }
-        // FIGURE, CAPTION, EQUATION, BREAK… anything else falls
-        // through silently for now.
+        // CAPTION, LATEX, BREAK… anything else falls through silently
+        // for now.
     }
 
     flush_state(&mut state, &mut current);
@@ -557,7 +613,12 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
         let Ok(frozen) = crate::hwpx::section_xml::parse_section_xml(bytes) else {
             continue;
         };
-        if comparable_text(&frozen.paragraphs) != comparable_text(&section.paragraphs) {
+        // Files from before EQUATION / TEXTBOX records existed show none
+        // of either; that isn't an edit.
+        let objects = objects_listed || crate::inline_objects::count(&section.paragraphs) > 0;
+        if comparable_text(&frozen.paragraphs, objects)
+            != comparable_text(&section.paragraphs, objects)
+        {
             section.stream_bytes = None;
             // Salvage the original page geometry before discarding
             // the frozen bytes — the rebuilt section must keep the
@@ -846,40 +907,59 @@ fn wipe_line_segments(paragraphs: &mut [Paragraph]) {
     for p in paragraphs {
         p.line_segments.clear();
         for control in &mut p.controls {
-            if let ControlKind::Table(table) = &mut control.kind {
-                for cell in &mut table.cells {
-                    wipe_line_segments(&mut cell.paragraphs);
+            match &mut control.kind {
+                ControlKind::Table(table) => {
+                    for cell in &mut table.cells {
+                        wipe_line_segments(&mut cell.paragraphs);
+                    }
                 }
+                ControlKind::TextBox(b) => {
+                    b.bodies.iter_mut().for_each(|b| wipe_line_segments(b))
+                }
+                _ => {}
             }
         }
     }
 }
 
-/// Concatenated paragraph text (tables included, depth-first) with
+/// Concatenated paragraph text (tables included, depth-first, and with
+/// `objects` also equation scripts and text boxes) with
 /// whitespace and U+FFFC object markers stripped — the equality key
 /// the verify-gate uses to decide whether the body records still
 /// match a frozen `SECTION_BYTES` cache. Whitespace-only edits are
 /// deliberately invisible to this key: false negatives there are
 /// harmless next to losing byte-equal replay on every roundtrip.
-fn comparable_text(paragraphs: &[Paragraph]) -> String {
-    fn walk(paragraphs: &[Paragraph], out: &mut String) {
+fn comparable_text(paragraphs: &[Paragraph], objects: bool) -> String {
+    fn walk(paragraphs: &[Paragraph], objects: bool, out: &mut String) {
         for p in paragraphs {
-            out.extend(
-                p.text
-                    .chars()
-                    .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}'),
-            );
+            out.push_str(&strip_visible(&p.text));
+            // The records list these ahead of a paragraph's tables.
+            for control in p.controls.iter().filter(|_| objects) {
+                match &control.kind {
+                    ControlKind::Equation(eq) => {
+                        out.push('\u{1}');
+                        out.push_str(&strip_visible(&eq.script));
+                    }
+                    ControlKind::TextBox(b) => {
+                        for body in &b.bodies {
+                            out.push('\u{2}');
+                            walk(body, objects, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             for control in &p.controls {
                 if let ControlKind::Table(table) = &control.kind {
                     for cell in &table.cells {
-                        walk(&cell.paragraphs, out);
+                        walk(&cell.paragraphs, objects, out);
                     }
                 }
             }
         }
     }
     let mut out = String::new();
-    walk(paragraphs, &mut out);
+    walk(paragraphs, objects, &mut out);
     out
 }
 
@@ -954,8 +1034,12 @@ struct LlmTableBuilder {
     /// paragraph at END TABLE — the anchor's paraShape decides the
     /// spacing around an inline table.
     anchor: Option<(u32, u32, bool)>,
+    /// Set when this collects a TEXTBOX rather than a TABLE: the shape
+    /// around the text. Each cell then holds one text body.
+    shell: Option<Vec<String>>,
 }
 
+#[derive(Default)]
 struct PendingCell {
     row: u16,
     col: u16,
@@ -1034,6 +1118,14 @@ impl LlmTableBuilder {
         });
         self.rows = self.rows.max(p.row + p.row_span);
         self.cols = self.cols.max(p.col + p.col_span);
+    }
+    /// Last paragraph of the current cell.
+    fn last_paragraph(&mut self) -> &mut Paragraph {
+        if self.cells.is_empty() && self.pending.is_none() {
+            self.pending = Some(PendingCell::default());
+        }
+        self.flush_pending();
+        last_or_new(&mut self.cells.last_mut().unwrap().paragraphs)
     }
     fn flush_pending(&mut self) {
         if let Some(p) = self.pending.take() {
@@ -1129,17 +1221,62 @@ fn flush_state(state: &mut State, section: &mut Section) {
             // builder stack innermost-first so nested cells aren't
             // lost, then land the outermost table in the section.
             while let Some(builder) = stack.pop() {
-                let anchor = builder.anchor;
-                let table = builder.finish();
-                let wrapper = table_wrapper(table, anchor);
-                if let Some(parent) = stack.last_mut() {
-                    parent.attach_paragraph(wrapper);
-                } else {
-                    section.paragraphs.push(wrapper);
-                }
+                close_builder(builder, stack.last_mut(), section);
             }
         }
     }
+}
+
+/// Land a finished table (as a paragraph of its own) or text box (in
+/// the paragraph before it) in its container.
+fn close_builder(
+    mut builder: LlmTableBuilder,
+    parent: Option<&mut LlmTableBuilder>,
+    section: &mut Section,
+) {
+    if let Some(shell) = builder.shell.take() {
+        builder.flush_pending();
+        let text_box = Control {
+            kind: ControlKind::TextBox(TextBoxControl {
+                shell,
+                bodies: builder.cells.into_iter().map(|c| c.paragraphs).collect(),
+            }),
+            caption_text: None,
+        };
+        let owner = match parent {
+            Some(p) => p.last_paragraph(),
+            None => last_or_new(&mut section.paragraphs),
+        };
+        owner.controls.push(text_box);
+        return;
+    }
+    let anchor = builder.anchor;
+    let wrapper = table_wrapper(builder.finish(), anchor);
+    match parent {
+        Some(p) => p.attach_paragraph(wrapper),
+        None => section.paragraphs.push(wrapper),
+    }
+}
+
+/// The paragraph an EQUATION or TEXTBOX record belongs to: the one
+/// written last, finishing it first if it is still open.
+fn last_paragraph<'a>(state: &'a mut State, section: &'a mut Section) -> &'a mut Paragraph {
+    if matches!(state, State::ExpectingParagraphText { .. }) {
+        flush_state(state, section);
+    }
+    if let State::InTable(stack) = state {
+        if let Some(builder) = stack.last_mut() {
+            return builder.last_paragraph();
+        }
+    }
+    last_or_new(&mut section.paragraphs)
+}
+
+fn last_or_new(paragraphs: &mut Vec<Paragraph>) -> &mut Paragraph {
+    if paragraphs.is_empty() {
+        paragraphs.push(Paragraph::default());
+    }
+    paragraphs.last_mut().unwrap()
 }
 
 /// Build the anchor paragraph a finished table lives in, applying

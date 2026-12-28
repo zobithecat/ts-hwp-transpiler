@@ -164,6 +164,8 @@ pub enum ControlKind {
     Table(TableControl),
     Equation(EquationControl),
     Picture(PictureControl),
+    /// A drawing object with paragraphs inside it.
+    TextBox(TextBoxControl),
     Unknown { code: [u8; 4], data: Vec<u8> },
 }
 
@@ -267,6 +269,35 @@ pub struct EquationControl {
     pub script: String,
     pub font: Option<String>,
     pub size_hwpu: i32,
+    /// Placement, as for tables. `None` for equations built from
+    /// scratch, which are written inline.
+    #[serde(default)]
+    pub layout: Option<ObjectLayout>,
+    /// Baseline position in percent of the height.
+    #[serde(default)]
+    pub baseline: i32,
+    /// `0x00BBGGRR`, as in `CharShape::color`.
+    #[serde(default)]
+    pub color: u32,
+    /// Script dialect, e.g. `Equation Version 60`.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Laid out as a whole line rather than as a character.
+    #[serde(default)]
+    pub line_mode: bool,
+}
+
+/// A shape (rectangle, ellipse, group, …) that holds text.
+///
+/// Only the text is typed. Everything about the shape itself — size,
+/// border, fill, placement — rides along as the HWPX XML around it.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TextBoxControl {
+    /// The shape's HWPX element with each text body cut out: body `i`
+    /// goes between `shell[i]` and `shell[i + 1]`.
+    pub shell: Vec<String>,
+    /// One paragraph list per text body; a group can hold several.
+    pub bodies: Vec<Vec<Paragraph>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

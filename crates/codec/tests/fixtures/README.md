@@ -23,6 +23,18 @@ curl -sL https://raw.githubusercontent.com/neolord0/hwplib/main/sample_hwp/mergi
 새 코드 path가 활성화되면 `sample_hwp/` 에서 더 추가 (image, equation,
 distribution 등).
 
+## readasoft/hwp-samples에서 vendor된 파일
+
+`hwp-samples/` 는 [readasoft/hwp-samples](https://github.com/readasoft/hwp-samples)
+(commit `d5fbca89`) 에서 가져왔다. `tests/sample_objects.rs` 가 쓴다.
+
+| 파일 | 무엇을 테스트하나 | 이용 조건 |
+|------|-------------------|-----------|
+| `math.hwpx` | 문장 중간 수식 5개 | CC BY 4.0, 리다소프트 |
+| `math-by-rhwp.hwp` | 같은 수식의 HWP5 `eqed` 레코드. `math.hwpx` 를 rhwp 0.9.0 으로 변환한 것 | CC BY 4.0, 리다소프트 (형식 변환) |
+| `litigation-power-of-attorney.hwp` | 표 셀 안 글상자("직인") | 법령 서식, 저작권법 제7조 |
+| `rnd-agreement.hwp` | 구역 3개 | 법령 서식, 저작권법 제7조 |
+
 ## Runner
 
 ```sh

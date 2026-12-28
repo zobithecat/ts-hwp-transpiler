@@ -552,6 +552,7 @@ fn fixture_controls_surface_in_trl() {
                     ControlKind::Table(_) => "tbl ".to_string(),
                     ControlKind::Equation(_) => "eqed".to_string(),
                     ControlKind::Picture(_) => "pic ".to_string(),
+                    ControlKind::TextBox(_) => "gso ".to_string(),
                     ControlKind::Unknown { code, .. } => ctrl_header::display_code(code),
                 };
                 *counts.entry(key).or_insert(0) += 1;

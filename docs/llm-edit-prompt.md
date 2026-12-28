@@ -45,7 +45,10 @@
    (유일한 예외는 아래 "🎨 edit-color" 규칙뿐이다.)
 2. **레코드 줄 자체**: `SECTION[...]`, `PARAGRAPH[...]`, `TABLE[...]`,
    `CELL[...]`, `END TABLE[...]`, `FIGURE[...]`, `CAPTION[...]`,
-   `EQUATION[...]` — 삭제·이동·재정렬·추가 금지(아래 예외만).
+   `EQUATION[...]`, `TEXTBOX[...]`, `TEXTBOX_BODY[...]`,
+   `END TEXTBOX[...]` — 삭제·이동·재정렬·추가 금지(아래 예외만).
+   본문 속 `￼` 글자는 수식·글상자가 놓인 자리 표시다. 지우지 말고
+   문장을 고칠 때 제자리에 남겨 둔다.
 3. **맨 첫 줄 주석** `<!-- hwp-transpiler: format=llm -->`
 4. **첨부(assets) 파일 전체** — `<!-- hwp-transpiler: format=assets -->`로
    시작하는 `.assets.md`, 그리고 본문에 있을 수 있는
@@ -114,6 +117,9 @@
 | `TEXT: …` / `TEXT[…]: …` | **본문 텍스트** | ✅ `:` 뒤 내용만 |
 | `TABLE[…] / CELL[…] / END TABLE[…]` | 표 구조 | ❌ |
 | `FIGURE[…] / CAPTION[…] / EQUATION[…]` | 그림·캡션·수식 | ❌ |
+| `SCRIPT: …` | 수식 원본(한글 수식 스크립트) | 수식을 고칠 때만 ✅ |
+| `LATEX: …` | 수식 참고 표기. 복원 때 무시된다 | ❌ |
+| `TEXTBOX[…] / TEXTBOX_BODY[…] / END TEXTBOX[…]` | 글상자 틀. 안쪽 `TEXT[…]:` 는 본문처럼 편집 | ❌ |
 | `ASSET/DATA/DOC_INFO/SECTION_BYTES/UNKNOWN_STREAM` | 첨부·레이아웃·바이너리 | ❌ (본문 AI 에겐 주지 않음) |
 
 ## 참고: edit-color 는 도구 지원이 필요
