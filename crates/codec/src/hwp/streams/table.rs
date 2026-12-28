@@ -73,6 +73,7 @@ pub fn parse(rec: &Record) -> Result<TableControl, IrError> {
         border_fill_id,
         valid_zones,
         cells: Vec::new(),
+        no_adjust: attribute >> 3 & 1 != 0,
         ..TableControl::default()
     })
 }
@@ -154,6 +155,15 @@ mod tests {
         let t = table_2x2();
         let bytes = emit(&t);
         assert_eq!(parse(&rec(bytes)).unwrap(), t);
+    }
+
+    #[test]
+    fn fixed_size_is_bit_3() {
+        let mut t = table_2x2();
+        for (attribute, no_adjust) in [(0b0111, false), (0b1000, true)] {
+            t.attribute = attribute;
+            assert_eq!(parse(&rec(emit(&t))).unwrap().no_adjust, no_adjust);
+        }
     }
 
     #[test]

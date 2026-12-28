@@ -520,7 +520,8 @@ pub fn rewrite_header_xml(original: &[u8], doc: &IrDocument) -> Result<Vec<u8>, 
                             {
                                 let id = idx as u32;
                                 if !c.contains(&id) {
-                                    emit_new_para_pr(id, shape, &mut insertion);
+                                    let heading = super::numbering::heading(&doc.doc_info, id, shape);
+                                    emit_new_para_pr(id, shape, &heading, &mut insertion);
                                 }
                             }
                             if !insertion.is_empty() {
@@ -1009,7 +1010,7 @@ fn emit_new_style(id: u32, style: &Style, out: &mut Vec<u8>) {
 /// don't collapse to a single uniform layout — without these
 /// every paragraph rendered with the same indent / spacing /
 /// padding regardless of paraShape id.
-fn emit_new_para_pr(id: u32, shape: &ParaShape, out: &mut Vec<u8>) {
+fn emit_new_para_pr(id: u32, shape: &ParaShape, heading: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(b"<hh:paraPr id=\"");
     out.extend_from_slice(id.to_string().as_bytes());
     // Everything below is decoded from HWP5's 속성 1 bitfield. The
@@ -1022,10 +1023,11 @@ fn emit_new_para_pr(id: u32, shape: &ParaShape, out: &mut Vec<u8>) {
                 r#"" tabPrIDRef="{tab}" condense="{condense}" fontLineHeight="{flh}" snapToGrid="{snap}" "#,
                 r#"suppressLineNumbers="0" checked="0">"#,
                 r#"<hh:align horizontal="{align}" vertical="{valign}"/>"#,
-                r#"<hh:heading type="NONE" idRef="0" level="0"/>"#,
+                r#"{heading}"#,
                 r#"<hh:breakSetting breakLatinWord="{latin}" breakNonLatinWord="{hangul}" widowOrphan="{widow}" keepWithNext="{kwn}" keepLines="{kl}" pageBreakBefore="{pbb}" lineWrap="BREAK"/>"#,
             ),
             tab = shape.tab_def_id,
+            heading = heading,
             condense = shape.condense(),
             flh = shape.font_line_height() as u8,
             snap = shape.snap_to_grid() as u8,
@@ -1063,15 +1065,16 @@ fn emit_new_para_pr(id: u32, shape: &ParaShape, out: &mut Vec<u8>) {
     //     HWP5 number in `<hp:default>`. Same for non-percent line
     //     spacing. Emit the identical pair.
     //
-    // Line-spacing kind comes from `line_spacing_kind` (HWP5
-    // attribute1 bits 0–1: 0=PERCENT, 1=FIXED, 2=SPACING_ONLY) and
-    // the value from `line_spacing` (5.0.2.5+) or `line_space_legacy`.
+    // Line-spacing kind and value come from `line_spacing_kind` and
+    // `line_spacing` (5.0.2.5+), or from `attribute` bits 0–1 and
+    // `line_space_legacy` where the record has no such fields.
     let legacy_value = shape.line_space_legacy.max(0) as u32;
     let raw_value = shape.line_spacing.unwrap_or(legacy_value);
     let (spacing_type, spacing_value, spacing_is_length) =
-        match shape.line_spacing_kind.unwrap_or(0) {
+        match shape.line_spacing_kind.unwrap_or(shape.attribute & 3) {
             1 => ("FIXED", raw_value, true),
             2 => ("BETWEEN_LINE", raw_value, true),
+            3 => ("AT_LEAST", raw_value, true),
             _ => ("PERCENT", if raw_value > 0 { raw_value } else { 160 }, false),
         };
     let branch = |div: i32| {
@@ -1096,7 +1099,9 @@ fn emit_new_para_pr(id: u32, shape: &ParaShape, out: &mut Vec<u8>) {
     );
     out.extend_from_slice(
         format!(
-            r#"<hh:border borderFillIDRef="{bf}" offsetLeft="{l}" offsetRight="{r}" offsetTop="{t}" offsetBottom="{b}" connect="0" ignoreMargin="0"/>"#,
+            r#"<hh:border borderFillIDRef="{bf}" offsetLeft="{l}" offsetRight="{r}" offsetTop="{t}" offsetBottom="{b}" connect="{connect}" ignoreMargin="{ignore}"/>"#,
+            connect = shape.attribute >> 28 & 1,
+            ignore = shape.attribute >> 29 & 1,
             bf = shape.border_fill_id,
             l = shape.left_border_space,
             r = shape.right_border_space,
@@ -1105,11 +1110,14 @@ fn emit_new_para_pr(id: u32, shape: &ParaShape, out: &mut Vec<u8>) {
         )
         .as_bytes(),
     );
+    let spacing = shape.attribute2.unwrap_or(0);
     out.extend_from_slice(
-        concat!(
-            r#"<hh:autoSpacing eAsianEng="0" eAsianNum="0"/>"#,
-            r#"</hh:paraPr>"#,
-        ).as_bytes(),
+        format!(
+            r#"<hh:autoSpacing eAsianEng="{}" eAsianNum="{}"/></hh:paraPr>"#,
+            spacing >> 4 & 1,
+            spacing >> 5 & 1,
+        )
+        .as_bytes(),
     );
 }
 

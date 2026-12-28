@@ -408,11 +408,13 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 if let State::ExpectingParagraphText {
                     para_shape_id: para_shape,
                     char_shape_id: char_shape,
+                    line_segments,
                     extras,
                     ..
                 } = std::mem::replace(&mut state, State::Idle)
                 {
-                    builder.anchor = Some(Anchor { para_shape, char_shape, extras });
+                    builder.anchor =
+                        Some(Anchor { para_shape, char_shape, line_segments, extras });
                 }
                 flush_state(&mut state, &mut current);
                 state = State::InTable(vec![builder]);
@@ -465,11 +467,12 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 if let State::ExpectingParagraphText {
                     para_shape_id: para_shape,
                     char_shape_id: char_shape,
+                    line_segments,
                     extras,
                     ..
                 } = std::mem::replace(&mut state, State::Idle)
                 {
-                    fig_anchor = Some(Anchor { para_shape, char_shape, extras });
+                    fig_anchor = Some(Anchor { para_shape, char_shape, line_segments, extras });
                 }
             }
             if !matches!(state, State::InTable(_)) {
@@ -1074,17 +1077,23 @@ impl Extras {
 struct Anchor {
     para_shape: u32,
     char_shape: u32,
+    line_segments: Vec<LineSegment>,
     extras: Extras,
 }
 
 impl Anchor {
     /// In a cell the table's or picture's own record tells:
-    /// `anchor=ps:cs` and the extras.
+    /// `anchor=ps:cs`, `lineseg=` and the extras.
     fn parse(attrs: &AttrMap, styled: bool) -> Option<Self> {
         let (ps, cs) = attrs.0.get("anchor")?.split_once(':')?;
         Some(Self {
             para_shape: ps.trim().parse().ok()?,
             char_shape: cs.trim().parse().ok()?,
+            line_segments: attrs
+                .0
+                .get("lineseg")
+                .map(|v| crate::lineseg_codec::decode(v))
+                .unwrap_or_default(),
             extras: Extras::parse(attrs, styled),
         })
     }
@@ -1094,6 +1103,7 @@ impl Anchor {
         if self.char_shape != 0 {
             para.char_shape_runs.push(CharShapeRun { start: 0, char_shape_id: self.char_shape });
         }
+        para.line_segments = self.line_segments;
         self.extras.apply(para);
     }
 }

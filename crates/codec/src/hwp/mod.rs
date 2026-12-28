@@ -2,6 +2,7 @@
 //! Stream ordering and record encoding follow `neolord0/hwplib`.
 
 pub mod blank;
+mod objects;
 pub mod ole;
 pub mod reader;
 pub mod streams;

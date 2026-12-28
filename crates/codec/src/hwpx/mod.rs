@@ -10,6 +10,7 @@
 pub(crate) mod columns;
 pub mod header_rewriter;
 pub mod header_xml;
+pub(crate) mod numbering;
 pub mod reader;
 pub mod section_writer;
 pub mod section_xml;

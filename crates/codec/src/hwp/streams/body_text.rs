@@ -89,8 +89,26 @@ pub fn parse_section(stream_bytes: &[u8], compressed: bool) -> Result<Section, I
     while iter.peek().is_some() {
         section.paragraphs.push(parse_paragraph(&mut iter, 0)?);
     }
+    crate::hwp::objects::describe_section(&mut section.paragraphs);
 
     Ok(section)
+}
+
+/// The paragraphs of a list that parsing left among a paragraph's raw
+/// records (captions, notes, headers). `records` starts at the
+/// LIST_HEADER; its paragraphs sit at the same level. Empty when they
+/// don't parse.
+pub(crate) fn parse_list(records: &[Record]) -> Vec<Paragraph> {
+    let Some(level) = records.first().map(|r| r.level) else { return Vec::new() };
+    let mut iter = records[1..].to_vec().into_iter().peekable();
+    let mut out = Vec::new();
+    while iter.peek().is_some_and(|r| r.tag == tag::PARA_HEADER && r.level == level) {
+        match parse_paragraph(&mut iter, level) {
+            Ok(p) => out.push(p),
+            Err(_) => return Vec::new(),
+        }
+    }
+    out
 }
 
 /// Consume one paragraph from `iter` whose PARA_HEADER is at `level`.

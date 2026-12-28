@@ -559,7 +559,7 @@ enum Hang<'a> {
     /// The bare PARAGRAPH record before it describes that paragraph.
     Anchor,
     /// In a cell, which has no such record: the paragraph's shape ids
-    /// (paragraph, character) and `extras_attr` go on the record itself.
+    /// (paragraph, character), lines and `extras_attr` go on the record itself.
     CellAnchor(u16, u32, &'a str),
     /// The paragraph written last, along with its text.
     Inline,
@@ -889,6 +889,11 @@ fn emit_inner_paragraphs(
         // An equation or text box needs the TEXT record even when
         // there's no text: it is the paragraph they attach to.
         let has_inline = p.controls.iter().any(crate::inline_objects::is_inline_object);
+        let lineseg_attr = if carry.lineseg && !p.line_segments.is_empty() {
+            format!(",lineseg={}", super::super::lineseg_codec::encode(&p.line_segments))
+        } else {
+            String::new()
+        };
         let mut settled = !text.is_empty() || !has_ctrl || has_inline;
         if settled {
             // Stamp `para_shape` / `char_shape` on cell text records
@@ -907,14 +912,6 @@ fn emit_inner_paragraphs(
                 .first()
                 .map(|r| r.char_shape_id)
                 .unwrap_or(0);
-            let lineseg_attr = if carry.lineseg && !p.line_segments.is_empty() {
-                format!(
-                    ",lineseg={}",
-                    super::super::lineseg_codec::encode(&p.line_segments)
-                )
-            } else {
-                String::new()
-            };
             line(out, &format!(
                 "TEXT[par-{inner_par_path},para_shape={ps},char_shape={cs}{runs}{lineseg_attr}{extras}]: {text}",
                 runs = runs_attr(&runs),
@@ -922,14 +919,16 @@ fn emit_inner_paragraphs(
                 text = escape_text(&text),
             ));
         }
+        let anchor_extras = lineseg_attr + &extras;
         for (ci, ctrl) in p.controls.iter().enumerate() {
             // A paragraph that only anchors a table or picture has no
-            // TEXT record to carry its shape ids; hang them on that.
+            // TEXT record to carry its shape ids and lines; hang them
+            // on that.
             let hang = if settled {
                 Hang::Inline
             } else {
                 let cs = p.char_shape_runs.first().map_or(0, |r| r.char_shape_id);
-                Hang::CellAnchor(p.header.para_shape_id, cs, &extras)
+                Hang::CellAnchor(p.header.para_shape_id, cs, &anchor_extras)
             };
             let inner_ctrl_path = format!("{inner_par_path}-c{ci}");
             match &ctrl.kind {

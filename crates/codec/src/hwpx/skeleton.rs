@@ -112,6 +112,9 @@ pub fn bundle_default_skeleton(doc: &mut IrDocument) {
             if let Some(tabs) = tab_properties_xml(&doc.doc_info) {
                 new = insert_before(&new, b"<hh:paraProperties", tabs.as_bytes());
             }
+            if let Some(xml) = super::numbering::to_xml(&doc.doc_info) {
+                new = insert_before(&new, b"<hh:paraProperties", xml.as_bytes());
+            }
             *header = new;
         }
     }
@@ -300,7 +303,8 @@ fn render_fontface_lang(lang: &str, faces: &[FontFace]) -> String {
                 kind(sub.kind),
             ));
         }
-        if let Some(t) = &ff.type_info {
+        // All 0xFF stands for "not known": say nothing instead.
+        if let Some(t) = ff.type_info.as_ref().filter(|t| t.family != 0xFF) {
             let family = match t.family {
                 1 => "FCAT_MYUNGJO",
                 2 => "FCAT_GOTHIC",

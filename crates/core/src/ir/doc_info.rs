@@ -274,7 +274,8 @@ pub struct ParaShape {
     pub attribute2: Option<u32>,
     /// HWP 5.0.2.5+.
     pub attribute3: Option<u32>,
-    /// HWP 5.0.3.0+. Supersedes `line_space_legacy`.
+    /// HWP 5.0.2.5+. Supersedes `line_space_legacy`, whose kind is in
+    /// `attribute`. 0 = percent, 1 = fixed, 2 = margin only, 3 = at least.
     pub line_spacing_kind: Option<u32>,
     pub line_spacing: Option<u32>,
 }
