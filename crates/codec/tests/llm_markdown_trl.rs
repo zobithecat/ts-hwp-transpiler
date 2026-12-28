@@ -78,11 +78,15 @@ fn trl_llm_output_has_globally_unique_ids() {
         "no recognisable caption text in LLM output"
     );
 
-    // No FFFC leakage.
-    assert!(
-        !md.contains('\u{FFFC}'),
-        "raw FFFC must not leak into LLM output"
-    );
+    // No FFFC leakage: the only ones left mark the place of the object
+    // whose record comes next.
+    let lines: Vec<&str> = md.lines().filter(|l| !l.is_empty()).collect();
+    for pair in lines.windows(2).filter(|p| p[0].contains('\u{FFFC}')) {
+        let object = pair[1].starts_with("EQUATION[")
+            || pair[1].starts_with("TEXTBOX[")
+            || (pair[1].starts_with("TABLE[") && pair[1].contains(",inline=1"));
+        assert!(object, "raw FFFC must not leak into LLM output: {}", pair[0]);
+    }
 }
 
 #[test]

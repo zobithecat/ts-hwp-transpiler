@@ -41,8 +41,10 @@
 //! END TEXTBOX[box-s0-p4-c1]
 //! ```
 //!
-//! EQUATION and TEXTBOX belong to the paragraph before them; the k-th
-//! U+FFFC in its text marks the k-th one's place in the sentence.
+//! EQUATION, TEXTBOX and a TABLE with `inline=1` belong to the paragraph
+//! before them; the k-th U+FFFC in its text marks the k-th one's place
+//! in the sentence. A TABLE without it follows a bare PARAGRAPH record
+//! (in a cell: carries `anchor=`) describing the paragraph it fills.
 //!
 //! **ID scheme** — purely positional, not derived from HWP5's
 //! `instance_id` (empirically many 한컴 documents assign the same
@@ -315,8 +317,8 @@ fn escape_text(s: &str) -> String {
 /// Whitespace is kept as authored: forms indent with leading spaces
 /// and pad with runs of them, so trimming or squeezing moves every
 /// line break. Soft hyphens are dropped, and so are object anchors but
-/// for those of equations and text boxes: their U+FFFC says where in
-/// the sentence the record that follows belongs. Run starts
+/// for those of tables, equations and text boxes: their U+FFFC says
+/// where in the sentence the record that follows belongs. Run starts
 /// are stored in raw PARA_TEXT units (a tab or anchor takes 8); they
 /// are mapped to UTF-16 offsets in the returned text.
 fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>) {
@@ -361,8 +363,11 @@ fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>) {
         }
     }
     // Marks alone say nothing the records' order doesn't, unless the
-    // character shape changes between them.
-    if text.trim().is_empty() || (runs.len() < 2 && text.chars().all(|c| c == '\u{FFFC}')) {
+    // character shape changes between them. For a paragraph that only
+    // holds a table not even that, nor the blanks beside it.
+    let sentence = para.controls.iter().any(crate::inline_objects::is_inline_object);
+    let marks_only = text.chars().all(|c| c == '\u{FFFC}' || (!sentence && c.is_whitespace()));
+    if text.trim().is_empty() || (marks_only && (!sentence || runs.len() < 2)) {
         text.clear();
     }
     (text, runs)
@@ -449,12 +454,14 @@ fn emit_paragraph(
         out.push('\n');
     }
 
+    let mut settled = has_text;
     for ci in emit_order(para, has_text) {
         let c = &para.controls[ci];
         let ctrl_path = format!("{path}-c{ci}");
         match &c.kind {
             ControlKind::Table(t) => {
-                emit_table(doc, t, out, llm, &ctrl_path, &para.text, carry_lineseg, None);
+                let hang = if settled { Hang::Inline } else { Hang::Anchor };
+                emit_table(doc, t, out, llm, &ctrl_path, &para.text, carry_lineseg, hang);
             }
             ControlKind::Picture(p) => {
                 emit_figure(p, c.caption_text.as_deref(), out);
@@ -465,20 +472,34 @@ fn emit_paragraph(
             ControlKind::TextBox(b) => {
                 emit_text_box(doc, b, out, llm, &ctrl_path, carry_lineseg);
             }
-            _ => {}
+            _ => continue,
         }
+        settled = true;
     }
 }
 
-/// Order to write a paragraph's controls in. EQUATION and TEXTBOX
-/// records attach to the paragraph written last, whereas a table or
+/// How a TABLE record says which paragraph the table hangs in.
+#[derive(Clone, Copy)]
+enum Hang {
+    /// The bare PARAGRAPH record before it describes that paragraph.
+    Anchor,
+    /// In a cell, which has no such record: the paragraph's shape ids
+    /// (paragraph, character) go on the TABLE itself.
+    CellAnchor(u16, u32),
+    /// The paragraph written last, along with its text.
+    Inline,
+}
+
+/// Order to write a paragraph's controls in. TABLE, EQUATION and
+/// TEXTBOX records attach to the paragraph written last, whereas a
 /// picture becomes a paragraph of its own on import. So the former go
-/// first — except after a bare PARAGRAPH record, which the table or
-/// picture takes for its own anchor.
+/// first, in order — except after a bare PARAGRAPH record with no table
+/// to claim it, which the picture takes for its own anchor.
 fn emit_order(para: &Paragraph, after_text: bool) -> Vec<usize> {
-    let inline = |i: &usize| crate::inline_objects::is_inline_object(&para.controls[*i]);
+    let picture = |i: &usize| matches!(para.controls[*i].kind, ControlKind::Picture(_));
+    let last = after_text || para.controls.iter().any(|c| matches!(c.kind, ControlKind::Table(_)));
     let mut order: Vec<usize> = (0..para.controls.len()).collect();
-    order.sort_by_key(|i| inline(i) != after_text);
+    order.sort_by_key(|i| picture(i) == last);
     order
 }
 
@@ -517,13 +538,15 @@ fn emit_table(
     path: &str,
     owner_para_text: &str,
     carry_lineseg: bool,
-    anchor: Option<(u16, u32)>,
+    hang: Hang,
 ) {
     let tbl_id = format!("tbl-{path}");
     let mut tbl_header =
         format!("TABLE[id={tbl_id},rows={},cols={}", t.rows, t.cols);
-    if let Some((ps, cs)) = anchor {
-        tbl_header.push_str(&format!(",anchor={ps}:{cs}"));
+    match hang {
+        Hang::Anchor => {}
+        Hang::CellAnchor(ps, cs) => tbl_header.push_str(&format!(",anchor={ps}:{cs}")),
+        Hang::Inline => tbl_header.push_str(",inline=1"),
     }
     if llm.domain_hints {
         let domain = infer_table_domain(t, owner_para_text);
@@ -787,7 +810,8 @@ fn emit_inner_paragraphs(
         // An equation or text box needs the TEXT record even when
         // there's no text: it is the paragraph they attach to.
         let has_inline = p.controls.iter().any(crate::inline_objects::is_inline_object);
-        if !text.is_empty() || !has_ctrl || has_inline {
+        let mut settled = !text.is_empty() || !has_ctrl || has_inline;
+        if settled {
             // Stamp `para_shape` / `char_shape` on cell text records
             // too. Cell paragraphs aren't routed through the top-
             // level PARAGRAPH path so the only place to carry the
@@ -827,12 +851,14 @@ fn emit_inner_paragraphs(
                     // A cell paragraph that only anchors a table has
                     // no TEXT record to carry its shape ids; hang them
                     // on the nested TABLE instead.
-                    let anchor = (text.is_empty() && !has_inline).then(|| {
+                    let hang = if settled {
+                        Hang::Inline
+                    } else {
                         let cs = p.char_shape_runs.first().map_or(0, |r| r.char_shape_id);
-                        (p.header.para_shape_id, cs)
-                    });
+                        Hang::CellAnchor(p.header.para_shape_id, cs)
+                    };
                     emit_table(
-                        doc, nested, out, llm, &inner_ctrl_path, &p.text, carry_lineseg, anchor,
+                        doc, nested, out, llm, &inner_ctrl_path, &p.text, carry_lineseg, hang,
                     );
                 }
                 ControlKind::Picture(pic) => {
@@ -844,8 +870,9 @@ fn emit_inner_paragraphs(
                 ControlKind::TextBox(b) => {
                     emit_text_box(doc, b, out, llm, &inner_ctrl_path, carry_lineseg);
                 }
-                _ => {}
+                _ => continue,
             }
+            settled = true;
         }
     }
 }

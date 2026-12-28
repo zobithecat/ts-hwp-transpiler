@@ -22,8 +22,9 @@
 //! direct entrypoint; `markdown::from_markdown` auto-detects via the
 //! leading `SECTION[id=` sigil and routes here.
 //!
-//! `EQUATION` and `TEXTBOX` records attach to the paragraph before
-//! them; a U+FFFC in its text says where. Caption records aren't
+//! `EQUATION`, `TEXTBOX` and `TABLE[…,inline=1]` records attach to the
+//! paragraph before them; a U+FFFC in its text says where. Any other
+//! `TABLE` gets a paragraph of its own. Caption records aren't
 //! decoded yet — they fall through as ignored lines, which is graceful
 //! but lossy. So does `LATEX`, a rendering of the `SCRIPT` lines that
 //! hold the equation itself.
@@ -357,7 +358,15 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             if let Some(v) = attrs.0.get("layout") {
                 builder.layout = parse_layout_attr(v);
             }
-            if let State::InTable(stack) = &mut state {
+            if attrs.get_int("inline").unwrap_or(0) != 0 {
+                // Settle the paragraph the table hangs in first.
+                last_paragraph(&mut state, &mut current);
+                builder.inline = true;
+                match &mut state {
+                    State::InTable(stack) => stack.push(builder),
+                    _ => state = State::InTable(vec![builder]),
+                }
+            } else if let State::InTable(stack) = &mut state {
                 // Nested table — the exporter emits these inside the
                 // owning CELL block. Push; END TABLE pops and attaches.
                 // `anchor=ps:cs` carries the shape ids of the cell
@@ -1034,6 +1043,8 @@ struct LlmTableBuilder {
     /// paragraph at END TABLE — the anchor's paraShape decides the
     /// spacing around an inline table.
     anchor: Option<(u32, u32, bool)>,
+    /// `inline=1`: the table hangs in the paragraph before it.
+    inline: bool,
     /// Set when this collects a TEXTBOX rather than a TABLE: the shape
     /// around the text. Each cell then holds one text body.
     shell: Option<Vec<String>>,
@@ -1227,8 +1238,8 @@ fn flush_state(state: &mut State, section: &mut Section) {
     }
 }
 
-/// Land a finished table (as a paragraph of its own) or text box (in
-/// the paragraph before it) in its container.
+/// Land a finished table or text box in its container: in the paragraph
+/// before it, or for a table not marked `inline` one of its own.
 fn close_builder(
     mut builder: LlmTableBuilder,
     parent: Option<&mut LlmTableBuilder>,
@@ -1243,14 +1254,15 @@ fn close_builder(
             }),
             caption_text: None,
         };
-        let owner = match parent {
-            Some(p) => p.last_paragraph(),
-            None => last_or_new(&mut section.paragraphs),
-        };
-        owner.controls.push(text_box);
+        owner_of(parent, section).controls.push(text_box);
         return;
     }
-    let anchor = builder.anchor;
+    if builder.inline {
+        let table = Control { kind: ControlKind::Table(builder.finish()), caption_text: None };
+        owner_of(parent, section).controls.push(table);
+        return;
+    }
+    let anchor = builder.anchor.take();
     let wrapper = table_wrapper(builder.finish(), anchor);
     match parent {
         Some(p) => p.attach_paragraph(wrapper),
@@ -1258,8 +1270,18 @@ fn close_builder(
     }
 }
 
-/// The paragraph an EQUATION or TEXTBOX record belongs to: the one
-/// written last, finishing it first if it is still open.
+fn owner_of<'a>(
+    parent: Option<&'a mut LlmTableBuilder>,
+    section: &'a mut Section,
+) -> &'a mut Paragraph {
+    match parent {
+        Some(p) => p.last_paragraph(),
+        None => last_or_new(&mut section.paragraphs),
+    }
+}
+
+/// The paragraph an EQUATION, TEXTBOX or inline TABLE record belongs
+/// to: the one written last, finishing it first if it is still open.
 fn last_paragraph<'a>(state: &'a mut State, section: &'a mut Section) -> &'a mut Paragraph {
     if matches!(state, State::ExpectingParagraphText { .. }) {
         flush_state(state, section);

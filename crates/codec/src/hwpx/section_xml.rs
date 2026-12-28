@@ -217,6 +217,7 @@ fn parse_run<R: BufRead>(
                 }
                 "tbl" => {
                     let table = parse_table(reader, &e)?;
+                    para.text.push(crate::inline_objects::MARK);
                     para.controls.push(Control {
                         kind: ControlKind::Table(table),
                         caption_text: None,
@@ -229,8 +230,8 @@ fn parse_run<R: BufRead>(
                         caption_text: None,
                     });
                 }
-                // These two sit in the sentence, so they also leave a
-                // mark in the text saying where.
+                // Like a table, these two leave a mark in the text
+                // saying where in the paragraph they are anchored.
                 "equation" => {
                     let equation = parse_equation(reader, &e)?;
                     para.text.push(crate::inline_objects::MARK);
@@ -645,9 +646,9 @@ fn parse_cell<R: BufRead>(
         col_span: 1,
         row_span: 1,
         border_fill_id,
-        // Same bits as the HWP5 list header: 0 own margin, 3-4 line
-        // wrap, 5-6 vertical align, 18 header (title) cell.
-        property: (u32_attr(start, "hasMargin").unwrap_or(0) & 1)
+        // Same bits as the HWP5 list header: 3-4 line wrap, 5-6
+        // vertical align, 16 own margin, 18 header (title) cell.
+        property: (u32_attr(start, "hasMargin").unwrap_or(0) & 1) << 16
             | (u32_attr(start, "header").unwrap_or(0) & 1) << 18,
         ..TableCell::default()
     };
