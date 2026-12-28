@@ -50,8 +50,13 @@ const HEADER_XML_STR: &str = r##"<?xml version="1.0" encoding="UTF-8" standalone
 /// to open the package when this is missing — the spec calls it
 /// optional but a bare-minimum stub keeps parity with Hancom-
 /// authored archives.
+///
+/// `xmlVersion` has to be there and match the header's `version`:
+/// readers take it as the cue for how lengths inside an `HwpUnitChar`
+/// `<hp:switch>` are meant. Without it rhwp draws every paragraph
+/// indent and margin at half size.
 pub const VERSION_XML: &[u8] = VERSION_XML_STR.as_bytes();
-const VERSION_XML_STR: &str = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes" ?><hv:HCFVersion xmlns:hv="http://www.hancom.co.kr/hwpml/2011/version" tagetApplication="WORDPROC" major="5" minor="1" micro="0" buildNumber="0"/>"##;
+const VERSION_XML_STR: &str = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes" ?><hv:HCFVersion xmlns:hv="http://www.hancom.co.kr/hwpml/2011/version" tagetApplication="WORDPROC" major="5" minor="1" micro="0" buildNumber="0" xmlVersion="1.4"/>"##;
 
 /// Document-level settings (zoom, view mode, …). Empty stub keeps
 /// viewers from complaining about a missing settings.xml; mutations
