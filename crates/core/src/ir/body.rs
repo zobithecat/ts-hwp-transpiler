@@ -90,6 +90,14 @@ impl ParagraphHeader {
     pub fn real_char_count(&self) -> u32 {
         self.char_count & 0x7FFF_FFFF
     }
+    /// Start this paragraph in the next column (`<hp:p columnBreak>`):
+    /// bit 3 of `divide_sort`, whatever the source.
+    pub fn column_break_before(&self) -> bool {
+        self.divide_sort & 0x08 != 0
+    }
+    pub fn set_column_break_before(&mut self, on: bool) {
+        self.divide_sort = self.divide_sort & !0x08 | (on as i8) << 3;
+    }
     /// Whether the top-bit marker is set. Exact semantics vary across HWP5
     /// revisions; preserved so the writer can round-trip the flag.
     pub fn has_marker_bit(&self) -> bool {

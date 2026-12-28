@@ -214,8 +214,15 @@ pub fn write_section_xml(
     for (i, para) in section.paragraphs.iter().enumerate() {
         // Offset paragraph ids by 1 so the synthetic leading
         // paragraph keeps id=0 to itself.
-        let para_prolog = if fold_into_first && i == 0 { prolog } else { None };
-        emit_paragraph(para, &mut out, (i as u32) + 1, &bin_lookup, para_prolog);
+        let mut lead = String::new();
+        if fold_into_first && i == 0 {
+            lead.push_str(prolog.unwrap_or_default());
+        }
+        for columns in super::columns::own_definitions(section, i) {
+            lead.push_str(&super::columns::to_xml(columns));
+        }
+        let lead = (!lead.is_empty()).then_some(lead.as_str());
+        emit_paragraph(para, &mut out, (i as u32) + 1, &bin_lookup, lead);
     }
 
     out.push_str("</hs:sec>");
@@ -285,10 +292,14 @@ pub(crate) fn sec_pr_from_hwp5_records(section: &Section) -> Option<String> {
             l = h(4), r = h(6), t = h(8), b = h(10),
         ));
     }
-    out.push_str(concat!(
-        r#"</hp:secPr>"#,
-        r#"<hp:ctrl><hp:colPr id="" type="NEWSPAPER" layout="LEFT" colCount="1" sameSz="1" sameGap="0"/></hp:ctrl>"#,
-    ));
+    out.push_str("</hp:secPr>");
+    let columns = section.paragraphs.first().and_then(|p| {
+        p.controls.iter().find_map(super::columns::definition)
+    });
+    match columns {
+        Some(data) => out.push_str(&super::columns::to_xml(data)),
+        None => out.push_str(super::columns::SINGLE),
+    }
     Some(out)
 }
 
@@ -379,23 +390,25 @@ fn emit_paragraph(
     out: &mut String,
     id: u32,
     bin_lookup: &BinLookup,
-    prolog: Option<&str>,
+    lead: Option<&str>,
 ) {
     let para_pr = para.header.para_shape_id;
     let style = para.header.style_id;
     let page_break = para.header.page_break_before as u8;
+    let column_break = para.header.column_break_before() as u8;
     out.push_str(&format!(
-        r#"<hp:p id="{id}" paraPrIDRef="{para_pr}" styleIDRef="{style}" pageBreak="{page_break}" columnBreak="0" merged="0">"#
+        r#"<hp:p id="{id}" paraPrIDRef="{para_pr}" styleIDRef="{style}" pageBreak="{page_break}" columnBreak="{column_break}" merged="0">"#
     ));
     // Section prolog (`<hp:secPr>` + colPr ctrl) rides in its own
     // leading run of the first content paragraph — Hancom's layout.
-    if let Some(prolog) = prolog {
+    // So does a column definition that takes over mid-section.
+    if let Some(lead) = lead {
         // The run takes the paragraph's own character shape: on an
         // otherwise empty first line it is what sets the line height,
         // and slot 0 is usually a larger body font.
         let cs = para.char_shape_runs.first().map_or(0, |r| r.char_shape_id);
         out.push_str(&format!(r#"<hp:run charPrIDRef="{cs}">"#));
-        out.push_str(prolog);
+        out.push_str(lead);
         out.push_str("</hp:run>");
     }
 

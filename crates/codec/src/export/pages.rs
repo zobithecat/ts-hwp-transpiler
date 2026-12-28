@@ -86,6 +86,9 @@ pub fn page_map(doc: &IrDocument) -> Option<PageMap> {
     }
 
     let mut page = 1u32;
+    // Lines restart at the top of a new *column* too; only the restart
+    // after the last column is a page.
+    let mut column = 0u32;
     let mut started = false; // anything placed yet?
     let mut prev: Option<LineSegment> = None;
     let mut sections = Vec::with_capacity(doc.sections.len());
@@ -94,6 +97,14 @@ pub fn page_map(doc: &IrDocument) -> Option<PageMap> {
         let body_h = layout.body_height;
         let mut table_idx = 0usize;
         let mut pages = Vec::with_capacity(section.paragraphs.len());
+        let mut columns = crate::hwpx::columns::opening_count(section);
+        let next_column = |page: &mut u32, column: &mut u32, columns: u32| {
+            *column += 1;
+            if *column >= columns {
+                *column = 0;
+                *page += 1;
+            }
+        };
         for (pi, para) in section.paragraphs.iter().enumerate() {
             let segs = &layout.segments[pi];
             let forced = para.header.page_break_before;
@@ -101,13 +112,23 @@ pub fn page_map(doc: &IrDocument) -> Option<PageMap> {
                 (Some(a), Some(b)) => is_page_reset(&a, b),
                 _ => false,
             };
-            if started && (forced || reset) {
+            // A new layout starts below the old one's columns, so lines
+            // that restart there are on a new page.
+            let new_columns = crate::hwpx::columns::last_count(para);
+            if started && (forced || (reset && (pi == 0 || new_columns.is_some()))) {
                 page += 1;
+                column = 0;
+            } else if started && (reset || para.header.column_break_before()) {
+                next_column(&mut page, &mut column, columns);
+            }
+            if let Some(n) = new_columns {
+                columns = n;
+                column = 0;
             }
             let mut first = page;
             for w in segs.windows(2) {
                 if is_page_reset(&w[0], &w[1]) {
-                    page += 1;
+                    next_column(&mut page, &mut column, columns);
                 }
             }
             if let Some(last) = segs.last() {

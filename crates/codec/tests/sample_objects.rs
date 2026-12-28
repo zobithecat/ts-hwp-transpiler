@@ -1,4 +1,4 @@
-//! Equations, text boxes, table anchors and extra sections must
+//! Equations, text boxes, columns, table anchors and extra sections must
 //! survive HWP(X) → MD → HWPX. Each used to vanish without a word; the fixtures are the
 //! documents that showed it (see `fixtures/README.md`).
 
@@ -413,4 +413,54 @@ fn cells_keep_their_own_margin() {
             assert!(xml.contains(r#"hasMargin="0""#));
         }
     }
+}
+
+const TWO_COLUMNS: &str = r#"<hp:ctrl><hp:colPr id="" type="NEWSPAPER" layout="LEFT" colCount="2" sameSz="1" sameGap="2268"/></hp:ctrl>"#;
+
+#[test]
+fn columns_survive() {
+    let doc = load("news.hwp");
+    for editable in [false, true] {
+        let md = to_llm(&doc, editable);
+        for md in [md.clone(), to_llm(&restore(&md), editable)] {
+            let xml = section_xml(&md);
+            assert_eq!(xml.matches("<hp:colPr").count(), 1);
+            assert!(xml.contains(&format!("</hp:secPr>{TWO_COLUMNS}")));
+            assert_eq!(xml.matches(r#"columnBreak="1""#).count(), 1);
+            assert!(enclosing_paragraph(&xml, "단 나눔과 읽는 차례")
+                .starts_with(r#"<hp:p id="8" "#));
+            let p = enclosing_paragraph(&xml, "단 나눔과 읽는 차례");
+            assert!(p[..p.find('>').unwrap()].contains(r#"columnBreak="1""#));
+        }
+    }
+}
+
+#[test]
+fn a_layout_change_mid_section_survives() {
+    // One column on top, two from the second article on.
+    let heading = "단 나눔과 읽는 차례";
+    let single = TWO_COLUMNS.replace(r#"colCount="2""#, r#"colCount="1""#).replace("2268", "0");
+    let mut doc = load("news.hwp");
+    let xml = section_xml(&to_llm(&doc, true));
+    let xml = xml.replacen(TWO_COLUMNS, &single, 1);
+    let p = xml.len() - enclosing_paragraph(&xml, heading).len();
+    let run = p + xml[p..].find("<hp:run").unwrap();
+    let xml = format!("{}<hp:run charPrIDRef=\"0\">{TWO_COLUMNS}</hp:run>{}", &xml[..run], &xml[run..]);
+    let xml = xml.replace(r#"columnBreak="1""#, r#"columnBreak="0""#);
+    doc.sections[0] = hwp_transpiler_codec::hwpx::section_xml::parse_section_xml(xml.as_bytes()).unwrap();
+
+    let md = to_llm(&doc, true);
+    assert_eq!(md.matches(",col_def=0810dc08").count(), 1);
+    let back = section_xml(&md);
+    assert!(back.contains(&format!("</hp:secPr>{single}")));
+    assert_eq!(back.matches("<hp:colPr").count(), 2);
+    let p = enclosing_paragraph(&back, heading);
+    assert!(p[..p.find(heading).unwrap()].contains(TWO_COLUMNS));
+}
+
+#[test]
+fn a_second_column_is_not_a_second_page() {
+    let doc = load("news.hwp");
+    let pages = hwp_transpiler_codec::export::pages::page_map(&doc).expect("layout");
+    assert_eq!(pages.total, 1);
 }
