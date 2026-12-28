@@ -1,5 +1,5 @@
-//! Equations, text boxes and extra sections must survive HWP(X) → MD →
-//! HWPX. Each used to vanish without a word; the fixtures are the
+//! Equations, text boxes, table anchors and extra sections must
+//! survive HWP(X) → MD → HWPX. Each used to vanish without a word; the fixtures are the
 //! documents that showed it (see `fixtures/README.md`).
 
 use hwp_transpiler_codec::export::markdown::{
@@ -325,4 +325,92 @@ fn hand_written_box_without_a_shell_gets_a_plain_one() {
     let back = restore(md);
     assert_eq!(box_texts(&back), ["상자 글"]);
     assert_eq!(text_boxes(&back)[0].bodies.len(), 1);
+}
+
+#[test]
+fn negative_offsets_are_written_unsigned() {
+    // The note table starts 300 left of its cell (≈1 mm).
+    let doc = load("employment-certificate.hwp");
+    let offsets = |doc: &IrDocument| -> Vec<i32> {
+        collect(doc, |_, k| match k {
+            ControlKind::Table(t) => t.layout.map(|l| l.horz_offset),
+            _ => None,
+        })
+    };
+    assert!(offsets(&doc).contains(&-300));
+    let md = to_llm(&doc, true);
+    assert!(section_xml(&md).contains(r#"horzOffset="4294966996""#));
+    assert_eq!(offsets(&restore(&md)), offsets(&doc));
+}
+
+fn section_xml(md: &str) -> String {
+    part(&restore_bytes(md), "Contents/section0.xml")
+}
+
+/// Text of `<hp:p>`s around each `needle`, nested ones included.
+fn enclosing_paragraph<'a>(xml: &'a str, needle: &str) -> &'a str {
+    let at = xml.find(needle).unwrap_or_else(|| panic!("{needle} not found"));
+    let mut open = Vec::new();
+    let mut i = 0;
+    while i < at {
+        let rest = &xml[i..];
+        if rest.starts_with("<hp:p ") {
+            open.push(i);
+        } else if rest.starts_with("</hp:p>") {
+            open.pop();
+        }
+        i += rest[1..].find('<').map_or(rest.len(), |n| n + 1);
+    }
+    let start = *open.last().expect("inside a paragraph");
+    &xml[start..]
+}
+
+#[test]
+fn a_table_stays_in_the_line_it_is_anchored_in() {
+    // The seal box floats from the line holding the date. In a line of
+    // its own below, it and all that follows sat about 7 mm lower.
+    let date = "년     월     일";
+    let doc = load("employment-certificate.hwp");
+    for editable in [false, true] {
+        let md = to_llm(&doc, editable);
+        assert_eq!(md.matches(",inline=1,").count(), 1);
+        let xml = section_xml(&md);
+        let p = enclosing_paragraph(&xml, date);
+        let table = p.find("<hp:tbl").expect("table in the paragraph");
+        assert!(table < p.find("임용권자").unwrap());
+        assert!(p.find("임용권자").unwrap() < p.find(date).unwrap());
+
+        // The same from HWPX, and after an edit to that very line.
+        let again = to_llm(&restore(&md), editable);
+        assert_eq!(again.matches(",inline=1,").count(), 1);
+        let edited = section_xml(&again.replace(date, "2027년 1월 4일"));
+        assert!(enclosing_paragraph(&edited, "2027년 1월 4일").contains("임용권자"));
+    }
+    // Without the attribute, as in older exports, a table still gets a
+    // paragraph of its own.
+    let old = to_llm(&doc, true).replace(",inline=1,", ",").replace('\u{FFFC}', "");
+    let xml = section_xml(&old);
+    let p = enclosing_paragraph(&xml, date);
+    assert!(p.find("</hp:p>").unwrap() < p.find("임용권자").unwrap());
+}
+
+#[test]
+fn cells_keep_their_own_margin() {
+    // Rows 3-7 of the budget table start with a 509 wide cell. Its own
+    // margins are 113; under the table's 510 Hangul widened the column
+    // and pushed the right edge off the paper.
+    let doc = load("rnd-agreement.hwp");
+    for editable in [false, true] {
+        let md = to_llm(&doc, editable);
+        for md in [md.clone(), to_llm(&restore(&md), editable)] {
+            let xml = section_xml(&md);
+            let end = xml.find(r#"<hp:cellSz width="509" height="6825"/>"#).expect("cell");
+            let cell = &xml[xml[..end].rfind("<hp:tc ").unwrap()..];
+            assert!(cell[..cell.find('>').unwrap()].contains(r#"hasMargin="1""#));
+            assert!(cell[cell.find("<hp:cellMargin").unwrap()..]
+                .starts_with(r#"<hp:cellMargin left="113" right="113" top="141" bottom="141"/>"#));
+            // Not every cell: the rest follow their table.
+            assert!(xml.contains(r#"hasMargin="0""#));
+        }
+    }
 }

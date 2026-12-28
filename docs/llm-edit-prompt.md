@@ -40,14 +40,14 @@
 1. **대괄호 `[ ... ]` 안의 모든 것.** 특히:
    `id=`, `para_shape=`, `char_shape=`, `lineseg=`, `level=`,
    `border_fill=`, `width=`, `text_width=`, `row=`, `col=`,
-   `rowspan=`, `colspan=`, `bin_id=`, `rows=`, `cols=`
+   `rowspan=`, `colspan=`, `bin_id=`, `rows=`, `cols=`, `inline=`
    → 값도, 순서도, 콤마도 그대로 둔다.
    (유일한 예외는 아래 "🎨 edit-color" 규칙뿐이다.)
 2. **레코드 줄 자체**: `SECTION[...]`, `PARAGRAPH[...]`, `TABLE[...]`,
    `CELL[...]`, `END TABLE[...]`, `FIGURE[...]`, `CAPTION[...]`,
    `EQUATION[...]`, `TEXTBOX[...]`, `TEXTBOX_BODY[...]`,
    `END TEXTBOX[...]` — 삭제·이동·재정렬·추가 금지(아래 예외만).
-   본문 속 `￼` 글자는 수식·글상자가 놓인 자리 표시다. 지우지 말고
+   본문 속 `￼` 글자는 수식·글상자·표가 놓인 자리 표시다. 지우지 말고
    문장을 고칠 때 제자리에 남겨 둔다.
 3. **맨 첫 줄 주석** `<!-- hwp-transpiler: format=llm -->`
 4. **첨부(assets) 파일 전체** — `<!-- hwp-transpiler: format=assets -->`로
@@ -115,7 +115,7 @@
 | `SECTION[id=…]` | 섹션 경계 | ❌ |
 | `PARAGRAPH[id=…,level=,para_shape=,char_shape=,lineseg=]` | 본문 문단 헤더 | ❌ (edit-color 시 char_shape 예외) |
 | `TEXT: …` / `TEXT[…]: …` | **본문 텍스트** | ✅ `:` 뒤 내용만 |
-| `TABLE[…] / CELL[…] / END TABLE[…]` | 표 구조 | ❌ |
+| `TABLE[…] / CELL[…] / END TABLE[…]` | 표 구조. `inline=1` 은 바로 앞 문단 안에 놓인 표 | ❌ |
 | `FIGURE[…] / CAPTION[…] / EQUATION[…]` | 그림·캡션·수식 | ❌ |
 | `SCRIPT: …` | 수식 원본(한글 수식 스크립트) | 수식을 고칠 때만 ✅ |
 | `LATEX: …` | 수식 참고 표기. 복원 때 무시된다 | ❌ |

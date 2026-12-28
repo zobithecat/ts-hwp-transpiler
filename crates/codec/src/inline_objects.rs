@@ -1,9 +1,10 @@
-//! Equations and text boxes: where they sit in a paragraph, and the
-//! small text codecs the Markdown carrier needs for them.
+//! Tables, equations and text boxes: where they sit in a paragraph, and
+//! the small text codecs the Markdown carrier needs for them.
 //!
 //! An equation is part of the sentence it is typed in, so its position
-//! matters as much as its script. The IR marks the spot with U+FFFC in
-//! `Paragraph::text`; this module pairs those marks with controls.
+//! matters as much as its script; a table hangs off the line it is
+//! anchored in. The IR marks the spot with U+FFFC in `Paragraph::text`;
+//! this module pairs those marks with controls.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hwp_transpiler_core::ir::body::ObjectLayout;
@@ -18,16 +19,21 @@ pub(crate) fn is_inline_object(c: &Control) -> bool {
     matches!(c.kind, ControlKind::Equation(_) | ControlKind::TextBox(_))
 }
 
-/// `(control index, UTF-16 offset in para.text)` for every equation
-/// and text box, in text order.
+/// Whether a U+FFFC in the text stands for this control.
+pub(crate) fn is_marked(c: &Control) -> bool {
+    is_inline_object(c) || matches!(c.kind, ControlKind::Table(_))
+}
+
+/// `(control index, UTF-16 offset in para.text)` for every table,
+/// equation and text box, in text order.
 ///
 /// HWP5 paragraphs carry a mark for *every* control, and the raw
-/// PARA_TEXT says which is which. Elsewhere only equations and text
-/// boxes are marked, so the k-th mark belongs to the k-th of them; one
-/// whose mark was edited away goes to the end of the paragraph.
+/// PARA_TEXT says which is which. Elsewhere only these three are
+/// marked, so the k-th mark belongs to the k-th of them; one whose
+/// mark was edited away goes to the end of the paragraph.
 pub(crate) fn offsets(para: &Paragraph) -> Vec<(usize, u32)> {
     let objects: Vec<usize> = (0..para.controls.len())
-        .filter(|&i| is_inline_object(&para.controls[i]))
+        .filter(|&i| is_marked(&para.controls[i]))
         .collect();
     if objects.is_empty() {
         return Vec::new();

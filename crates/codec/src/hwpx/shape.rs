@@ -38,8 +38,9 @@ fn placement(l: &ObjectLayout) -> String {
         hrel = pick(8, 3, &["PAPER", "PAGE", "COLUMN", "PARA"], "PARA"),
         valign = pick(5, 7, &["TOP", "CENTER", "BOTTOM", "INSIDE", "OUTSIDE"], "TOP"),
         halign = pick(10, 7, &["LEFT", "CENTER", "RIGHT", "INSIDE", "OUTSIDE"], "LEFT"),
-        voff = l.vert_offset,
-        hoff = l.horz_offset,
+        // As for tables: negative offsets go out unsigned.
+        voff = l.vert_offset as u32,
+        hoff = l.horz_offset as u32,
         ml = m[0], mr = m[1], mt = m[2], mb = m[3],
     )
 }

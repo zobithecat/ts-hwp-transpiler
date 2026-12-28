@@ -429,9 +429,9 @@ fn emit_paragraph(
 }
 
 /// Walk the paragraph's char_shape_runs, emitting one `<hp:run>` per
-/// contiguous stretch. The last run also emits any non-text controls
-/// (tables, pictures) from `para.controls` — HWPX keeps those inside
-/// the run that ends the paragraph, not as paragraph-level siblings.
+/// contiguous stretch. Tables, equations and text boxes go into the run
+/// their mark falls in; the last run also emits any pictures — HWPX
+/// keeps those inside a run, not as paragraph-level siblings.
 fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: &BinLookup) {
     let text_u16: Vec<u16> = para.text.encode_utf16().collect();
     let total = text_u16.len() as u32;
@@ -478,9 +478,9 @@ fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: 
 
 /// Emit a single `<hp:run>` over `range`, the `(start, end,
 /// full_utf16)` slice of the paragraph it covers. `is_last` marks the
-/// paragraph's final run, which carries its tables and pictures.
-/// `inline` lists the equations and text boxes anchored in this run
-/// (control index, offset), written between the text around them.
+/// paragraph's final run, which carries its pictures. `inline` lists
+/// the tables, equations and text boxes anchored in this run (control
+/// index, offset), written between the text around them.
 fn emit_run_with_range(
     para: &Paragraph,
     out: &mut String,
@@ -499,8 +499,7 @@ fn emit_run_with_range(
         if s < e { String::from_utf16_lossy(&full_utf16[s..e]) } else { String::new() }
     };
 
-    // Real HWPX puts inline controls (`<hp:pic>` / `<hp:tbl>`) *before*
-    // the run's `<hp:t>`. The IR's text carries U+FFFC object-
+    // Real HWPX puts pictures (`<hp:pic>`) *before* the run's `<hp:t>`. The IR's text carries U+FFFC object-
     // replacement markers as positional placeholders for those
     // controls — they must NOT round-trip into the output, otherwise
     // Hancom viewers render the literal "obj" glyph and the picture
@@ -508,9 +507,9 @@ fn emit_run_with_range(
     if is_last {
         for ctrl in &para.controls {
             match &ctrl.kind {
-                ControlKind::Table(t) => emit_table(t, out, bin_lookup),
                 ControlKind::Picture(p) => emit_picture(p, out, bin_lookup),
-                // Equations and text boxes go into the text below.
+                // Tables, equations and text boxes go into the text
+                // below: a table's anchor line is the one it sits in.
                 // Shapes without text have no XML form here yet and
                 // drop silently. Documented gap.
                 _ => {}
@@ -529,6 +528,7 @@ fn emit_run_with_range(
         emit_text(slice(from, *at), out);
         from = from.max(*at);
         match &para.controls[*ctrl].kind {
+            ControlKind::Table(t) => emit_table(t, out, bin_lookup),
             ControlKind::Equation(eq) => super::shape::emit_equation(eq, out),
             ControlKind::TextBox(b) => emit_text_box(b, out, bin_lookup),
             _ => {}
@@ -656,8 +656,10 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
         hrel = pick(8, 3, &["PAPER", "PAGE", "COLUMN", "PARA"], "PARA"),
         valign = pick(5, 7, &["TOP", "CENTER", "BOTTOM", "INSIDE", "OUTSIDE"], "TOP"),
         halign = pick(10, 7, &["LEFT", "CENTER", "RIGHT", "INSIDE", "OUTSIDE"], "LEFT"),
-        voff = l.map_or(0, |l| l.vert_offset),
-        hoff = l.map_or(0, |l| l.horz_offset),
+        // Hancom writes a negative offset as the unsigned 32-bit number;
+        // Hangul takes "-300" for 0.
+        voff = l.map_or(0, |l| l.vert_offset as u32),
+        hoff = l.map_or(0, |l| l.horz_offset as u32),
         ol = om[0], or = om[1], ot = om[2], ob = om[3],
         // Source inner padding when captured; the Hancom default
         // (141 all round) only for from-scratch tables. A different
@@ -695,14 +697,15 @@ fn emit_cell(cell: &TableCell, out: &mut String, bin_lookup: &BinLookup, hwp5_so
             r#"<hp:tc name="" header="{header}" hasMargin="{margin}" protect="0" "#,
             r#"editable="0" dirty="0" borderFillIDRef="{border}">"#,
         ),
-        // For HWP5-sourced cells `property` holds the upper half of
-        // the list-header attribute: bit 0 (= attribute bit 16) "cell
-        // has its own inner margin", bits 5-6 (= 21-22) vertical
-        // alignment. Other sources leave it 0 and get the defaults.
+        // `property` is the HWP5 list-header attribute: bits 5-6
+        // vertical alignment, bit 16 "cell has its own inner margin".
+        // Without that flag Hangul applies the table's margin, which
+        // widens a column narrower than that margin allows. Tables
+        // built from scratch leave it 0 and get the defaults.
         // Bit 18 marks a title cell — the row a table with
         // `repeatHeader` reprints at the top of each page it spans.
         header = if hwp5_source { (cell.property >> 18) & 1 } else { 0 },
-        margin = if hwp5_source { cell.property & 1 } else { 0 },
+        margin = if hwp5_source { (cell.property >> 16) & 1 } else { 0 },
         border = cell.border_fill_id,
     ));
     let vert_align = match (hwp5_source, (cell.property >> 5) & 3) {
