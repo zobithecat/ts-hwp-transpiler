@@ -21,10 +21,12 @@
 //!   [opt HWP 5.0.2.5+]  u32 line_spacing
 //!
 //! `line_spacing_kind` is NOT a separate binary field — it's packed
-//! into `attribute` bits 0–1 (per HWP 5.0 spec table 44):
-//! 0 = PERCENT (글자에 따라 %), 1 = FIXED (고정값), 2 = SPACING_ONLY
-//! (여백만 지정). The IR exposes it as a separate `Option<u32>` so
-//! emitters don't have to mask the attribute themselves.
+//! into `attribute3` bits 0–4 (HWP 5.0 spec table 46): 0 = PERCENT
+//! (글자에 따라 %), 1 = FIXED (고정값), 2 = SPACING_ONLY (여백만 지정),
+//! 3 = AT_LEAST (최소). `attribute` bits 0–1 hold the kind for Hangul
+//! 2007 and older, along with `line_space_legacy`; the two can differ.
+//! The IR exposes the one in force as an `Option<u32>` so emitters
+//! don't have to mask attributes themselves.
 //!
 //! Base size: 42 bytes. Growth: +4 → 46 → 50 → 54 bytes.
 
@@ -72,12 +74,8 @@ pub fn parse(rec: &Record) -> Result<ParaShape, IrError> {
     let attribute2 = (n >= WITH_ATTR2).then(|| c.u32()).transpose()?;
     let attribute3 = (n >= WITH_ATTR3).then(|| c.u32()).transpose()?;
     let line_spacing = (n >= WITH_LINE_SPACING).then(|| c.u32()).transpose()?;
-    // Kind is packed into attribute bits 0-1 (HWP 5.0 spec table 44):
-    //   0 = PERCENT (글자에 따라), 1 = FIXED (고정값),
-    //   2 = SPACING_ONLY (여백만 지정).
-    // Surface it as an `Option<u32>` aligned with `line_spacing` so
-    // both are present together (5.0.2.5+) or both absent.
-    let line_spacing_kind = line_spacing.map(|_| attribute & 0x3);
+    // Present together with `line_spacing` (5.0.2.5+), or both absent.
+    let line_spacing_kind = line_spacing.and(attribute3).map(|a| a & 0x1F);
 
     Ok(ParaShape {
         attribute,
@@ -121,22 +119,11 @@ pub fn emit(ps: &ParaShape) -> Vec<u8> {
         out.extend_from_slice(&a.to_le_bytes());
     }
     if let Some(a) = ps.attribute3 {
+        // The IR's kind wins, should it have been changed.
+        let a = ps.line_spacing_kind.map_or(a, |k| a & !0x1F | k & 0x1F);
         out.extend_from_slice(&a.to_le_bytes());
     }
-    // `line_spacing_kind` is packed into `attribute` bits 0–1; the
-    // serialized form has only the value as a u32. Mask the kind
-    // back into attribute on emit so a parse → emit round-trip
-    // stays bit-equal even if the IR was constructed manually.
     if let Some(v) = ps.line_spacing {
-        // Patch attribute's low 2 bits with kind if it diverged.
-        if let Some(k) = ps.line_spacing_kind {
-            let k = k & 0x3;
-            let live = ps.attribute & 0x3;
-            if live != k {
-                let patched = (ps.attribute & !0x3) | k;
-                out[0..4].copy_from_slice(&patched.to_le_bytes());
-            }
-        }
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
@@ -203,10 +190,8 @@ mod tests {
             top_border_space: -3,
             bottom_border_space: -3,
             attribute2: Some(0),
-            attribute3: Some(0),
-            // attribute bits 0–1 = 1 (FIXED line spacing kind), so
-            // the parser derives kind=1 on read-back. Keep the
-            // sample consistent with that.
+            // Bits 0–4 are the line spacing kind.
+            attribute3: Some(1),
             line_spacing_kind: Some(1),
             line_spacing: Some(160),
         }
@@ -230,6 +215,21 @@ mod tests {
         let bytes = emit(&ps);
         assert_eq!(bytes.len(), BASE);
         assert_eq!(parse(&rec(bytes)).unwrap(), ps);
+    }
+
+    #[test]
+    fn line_spacing_kind_is_the_newer_one() {
+        // Percent for Hangul 2007, "at least" for later ones.
+        let mut ps = sample();
+        ps.attribute = 0;
+        ps.attribute3 = Some(3);
+        ps.line_spacing_kind = Some(3);
+        let bytes = emit(&ps);
+        assert_eq!(bytes[..4], [0; 4]);
+        assert_eq!(parse(&rec(bytes)).unwrap().line_spacing_kind, Some(3));
+        // A changed kind reaches the record.
+        ps.line_spacing_kind = Some(1);
+        assert_eq!(parse(&rec(emit(&ps))).unwrap().attribute3, Some(1));
     }
 
     #[test]

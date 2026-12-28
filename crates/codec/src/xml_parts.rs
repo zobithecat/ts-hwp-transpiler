@@ -101,7 +101,7 @@ pub(crate) fn resolve(paragraphs: &mut [Paragraph], parts: &Parts) {
 
 /// A field opens in one place and closes in another. An edit that took
 /// out one end takes the other with it.
-fn drop_broken_fields(paragraphs: &mut [Paragraph]) {
+pub(crate) fn drop_broken_fields(paragraphs: &mut [Paragraph]) {
     fn id<'a>(xml: &'a str, tag: &str, attr: &str) -> Option<&'a str> {
         let element = xml.split_once(tag)?.1.split('>').next()?;
         element.split_once(attr)?.1.split('"').next()

@@ -31,6 +31,14 @@ const WIDTHS_MM: [&str; 16] = [
 /// `<hp:ctrl>` for a one-column body.
 pub(crate) const SINGLE: &str = r#"<hp:ctrl><hp:colPr id="" type="NEWSPAPER" layout="LEFT" colCount="1" sameSz="1" sameGap="0"/></hp:ctrl>"#;
 
+pub(crate) fn line_type(v: u8) -> &'static str {
+    LINES.get(v as usize).copied().unwrap_or("SOLID")
+}
+
+pub(crate) fn line_width(v: u8) -> &'static str {
+    WIDTHS_MM.get(v as usize).copied().unwrap_or("0.12")
+}
+
 pub(crate) fn control(data: Vec<u8>) -> Control {
     Control { kind: ControlKind::Unknown { code: CODE, data }, caption_text: None }
 }
@@ -94,8 +102,8 @@ pub(crate) fn to_xml(data: &[u8]) -> String {
         if *line != 0 {
             children.push_str(&format!(
                 r##"<hp:colLine type="{}" width="{} mm" color="#{r:02X}{g:02X}{b:02X}"/>"##,
-                LINES.get(*line as usize).unwrap_or(&"SOLID"),
-                WIDTHS_MM.get(*width as usize).unwrap_or(&"0.12"),
+                line_type(*line),
+                line_width(*width),
             ));
         }
     }

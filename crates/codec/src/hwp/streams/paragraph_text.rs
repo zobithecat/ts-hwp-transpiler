@@ -62,11 +62,17 @@ pub fn raw_to_text_offsets(rec: &Record) -> Vec<u32> {
     decode_units(&units).1
 }
 
-/// Text offset of each *extended* control character, i.e. those that
-/// own a CTRL_HEADER record, in order: entry `i` belongs to the
-/// paragraph's `i`-th control. Inline controls (field ends, tabs, …)
-/// leave a mark in the text too but have no record.
-pub fn control_offsets(rec: &Record) -> Vec<u32> {
+/// A control character that takes eight units, tabs aside.
+pub(crate) struct Mark {
+    /// Text offset of its U+FFFC.
+    pub at: u32,
+    pub code: u16,
+    /// *Extended* controls own a CTRL_HEADER record, *inline* ones
+    /// (field ends and such) don't.
+    pub has_record: bool,
+}
+
+pub(crate) fn marks(rec: &Record) -> Vec<Mark> {
     let units: Vec<u16> = rec
         .data
         .chunks_exact(2)
@@ -76,18 +82,21 @@ pub fn control_offsets(rec: &Record) -> Vec<u32> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < units.len() {
-        i += match units[i] {
-            0x01..=0x03 | 0x0B | 0x0C | 0x0E..=0x12 | 0x15..=0x17 => {
-                if i + EXTENDED_UNITS <= units.len() {
-                    out.push(map[i]);
-                }
-                EXTENDED_UNITS
-            }
-            0x04..=0x09 | 0x13 | 0x14 => EXTENDED_UNITS,
-            _ => 1,
-        };
+        let code = units[i];
+        let has_record = matches!(code, 0x01..=0x03 | 0x0B | 0x0C | 0x0E..=0x12 | 0x15..=0x17);
+        let inline = matches!(code, 0x04..=0x09 | 0x13 | 0x14);
+        if (has_record || inline && code != 0x09) && i + EXTENDED_UNITS <= units.len() {
+            out.push(Mark { at: map[i], code, has_record });
+        }
+        i += if has_record || inline { EXTENDED_UNITS } else { 1 };
     }
     out
+}
+
+/// Text offset of each *extended* control character, in order: entry
+/// `i` belongs to the paragraph's `i`-th control.
+pub fn control_offsets(rec: &Record) -> Vec<u32> {
+    marks(rec).iter().filter(|m| m.has_record).map(|m| m.at).collect()
 }
 
 /// Shared walker: decoded text units, and the raw→text offset table.

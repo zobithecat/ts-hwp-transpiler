@@ -312,3 +312,25 @@ fn section_properties_are_written_once() {
     }
     assert_eq!(xml.matches("<hp:footNotePr>").count(), doc.sections[0].sec_pr_xml.as_deref().unwrap_or("").matches("<hp:footNotePr>").count());
 }
+
+#[test]
+fn a_paragraph_holding_only_an_object_keeps_its_lines() {
+    let line = |height: u32| format!(
+        concat!(
+            r#"<hp:linesegarray><hp:lineseg textpos="0" vertpos="1600" vertsize="{0}" textheight="{0}" "#,
+            r#"baseline="900" spacing="600" horzpos="0" horzsize="30000" flags="393216"/></hp:linesegarray>"#,
+        ),
+        height,
+    );
+    let with_line = |p: String, height: u32| p.replace("</hp:run></hp:p>", &format!("</hp:run>{}</hp:p>", line(height)));
+    let cell = with_line(p("", &picture("")), 10003);
+    let table = p("", &table(&cell));
+    let at = table.rfind("</hp:p>").unwrap();
+    let (_, mut doc) = document(&format!("{}{}{}", &table[..at], line(2017), &table[at..]));
+    // As from HWP: no section to replay, yet its line positions stand.
+    doc.unknown_streams.remove(SECTION);
+    let (main, assets) = export(&doc, false, true);
+    let xml = restore(&format!("{main}\n\n{assets}"));
+    assert_in(&xml, &line(10003));
+    assert_in(&xml, &line(2017));
+}

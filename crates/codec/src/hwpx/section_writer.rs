@@ -75,6 +75,8 @@ pub struct ShapeRefBounds {
     pub para_shapes: usize,
     pub styles: usize,
     pub border_fills: usize,
+    /// Numberings the header defines, counted from 1.
+    pub numberings: usize,
 }
 
 impl ShapeRefBounds {
@@ -86,6 +88,7 @@ impl ShapeRefBounds {
             para_shapes: usize::MAX,
             styles: usize::MAX,
             border_fills: usize::MAX,
+            numberings: usize::MAX,
         }
     }
 
@@ -106,7 +109,19 @@ impl ShapeRefBounds {
             } else {
                 doc.doc_info.border_fills.len()
             },
+            numberings: super::numbering::count(doc),
         }
+    }
+
+    /// The section's outline follows numbering `outlineShapeIDRef`, 0
+    /// for none.
+    fn clamp_outline(&self, sec_pr: &str) -> String {
+        let mut xml = [sec_pr.to_string()];
+        super::shape::set_attr(&mut xml, "hp:secPr", "outlineShapeIDRef", |v| {
+            (v.parse::<usize>().ok()? > self.numberings).then(|| "0".into())
+        });
+        let [xml] = xml;
+        xml
     }
 
     fn clamp_paragraph(&self, p: &mut Paragraph) {
@@ -208,6 +223,8 @@ pub fn write_section_xml(
         None => sec_pr_from_hwp5_records(section),
     };
     let prolog = section.sec_pr_xml.as_deref().or(synthesised.as_deref());
+    let prolog = prolog.map(|xml| bounds.clamp_outline(xml));
+    let prolog = prolog.as_deref();
     if prolog.is_none() || section.paragraphs.is_empty() {
         // No captured prolog (HWP5 / from-scratch), or nothing to
         // fold it into — fall back to the synthetic A4 carrier.
@@ -248,6 +265,7 @@ pub fn write_section_xml(
 /// the section carries no `PAGE_DEF` (from-scratch documents).
 pub(crate) fn sec_pr_from_hwp5_records(section: &Section) -> Option<String> {
     const PAGE_DEF: u16 = 0x0049;
+    const FOOTNOTE_SHAPE: u16 = 0x004A;
     const PAGE_BORDER_FILL: u16 = 0x004B;
     let records = || {
         section
@@ -265,23 +283,59 @@ pub(crate) fn sec_pr_from_hwp5_records(section: &Section) -> Option<String> {
         _ => "LEFT_ONLY",
     };
 
+    // `secd`: u32 property, u16 column gap, u16 line and character
+    // grid, u32 default tab, u16 outline numbering, first page,
+    // picture, table and equation number.
+    let secd = section
+        .paragraphs
+        .first()
+        .and_then(|p| {
+            p.controls.iter().find_map(|c| match &c.kind {
+                ControlKind::Unknown { code, data } if code == b"dces" => Some(data.as_slice()),
+                _ => None,
+            })
+        })
+        .filter(|d| d.len() >= 24);
+    let sh = |i: usize, default: u16| {
+        secd.map_or(default, |d| u16::from_le_bytes([d[i], d[i + 1]]))
+    };
+    let prop = u32::from(sh(0, 0)) | u32::from(sh(2, 0)) << 16;
+    let tab = u32::from(sh(10, 8000)) | u32::from(sh(12, 0)) << 16;
+    let hide = |bit: u32| prop >> bit & 1;
+
     let mut out = String::new();
-    out.push_str(concat!(
-        r#"<hp:secPr id="" textDirection="HORIZONTAL" spaceColumns="1134" tabStop="8000" tabStopVal="4000" tabStopUnit="HWPUNIT" outlineShapeIDRef="0" memoShapeIDRef="0" textVerticalWidthHead="0" masterPageCnt="0">"#,
-        r#"<hp:grid lineGrid="0" charGrid="0" wonggojiFormat="0"/>"#,
-        r#"<hp:startNum pageStartsOn="BOTH" page="0" pic="0" tbl="0" equation="0"/>"#,
-        r#"<hp:visibility hideFirstHeader="0" hideFirstFooter="0" hideFirstMasterPage="0" border="SHOW_ALL" fill="SHOW_ALL" hideFirstPageNum="0" hideFirstEmptyLine="0" showLineNumber="0"/>"#,
-        r#"<hp:lineNumberShape restartType="0" countBy="0" distance="0" startNumber="0"/>"#,
+    out.push_str(&format!(
+        concat!(
+            r#"<hp:secPr id="" textDirection="HORIZONTAL" spaceColumns="{gap}" tabStop="{tab}" tabStopVal="{half}" tabStopUnit="HWPUNIT" outlineShapeIDRef="{outline}" memoShapeIDRef="0" textVerticalWidthHead="0" masterPageCnt="0">"#,
+            r#"<hp:grid lineGrid="{lines}" charGrid="{chars}" wonggojiFormat="0"/>"#,
+            r#"<hp:startNum pageStartsOn="{starts}" page="{page}" pic="{pic}" tbl="{tbl}" equation="{eq}"/>"#,
+            r#"<hp:visibility hideFirstHeader="{h0}" hideFirstFooter="{h1}" hideFirstMasterPage="{h2}" border="{border}" fill="{fill}" hideFirstPageNum="{h5}" hideFirstEmptyLine="{h19}" showLineNumber="0"/>"#,
+            r#"<hp:lineNumberShape restartType="0" countBy="0" distance="0" startNumber="0"/>"#,
+        ),
+        gap = sh(4, 1134),
+        tab = tab,
+        half = tab / 2,
+        outline = sh(14, 0),
+        lines = sh(6, 0),
+        chars = sh(8, 0),
+        starts = ["BOTH", "EVEN", "ODD", "BOTH"][(prop >> 20 & 3) as usize],
+        page = sh(16, 0), pic = sh(18, 0), tbl = sh(20, 0), eq = sh(22, 0),
+        h0 = hide(0), h1 = hide(1), h2 = hide(2), h5 = hide(5), h19 = hide(19),
+        border = match (hide(3), hide(8)) { (1, _) => "HIDE_FIRST", (_, 1) => "SHOW_FIRST", _ => "SHOW_ALL" },
+        fill = match (hide(4), hide(9)) { (1, _) => "HIDE_FIRST", (_, 1) => "SHOW_FIRST", _ => "SHOW_ALL" },
     ));
     out.push_str(&format!(
         r#"<hp:pagePr landscape="{landscape}" width="{w}" height="{h}" gutterType="{gutter_type}"><hp:margin header="{hd}" footer="{ft}" gutter="{g}" left="{l}" right="{r}" top="{t}" bottom="{b}"/></hp:pagePr>"#,
         w = u(0), h = u(4), l = u(8), r = u(12), t = u(16), b = u(20),
         hd = u(24), ft = u(28), g = u(32),
     ));
-    out.push_str(concat!(
-        r##"<hp:footNotePr><hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar=")" supscript="0"/><hp:noteLine length="-1" type="SOLID" width="0.12 mm" color="#000000"/><hp:noteSpacing betweenNotes="850" belowLine="567" aboveLine="850"/><hp:numbering type="CONTINUOUS" newNum="1"/><hp:placement place="EACH_COLUMN" beneathText="0"/></hp:footNotePr>"##,
-        r##"<hp:endNotePr><hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar=")" supscript="0"/><hp:noteLine length="-1" type="SOLID" width="0.12 mm" color="#000000"/><hp:noteSpacing betweenNotes="0" belowLine="0" aboveLine="0"/><hp:numbering type="CONTINUOUS" newNum="1"/><hp:placement place="END_OF_DOCUMENT" beneathText="0"/></hp:endNotePr>"##,
-    ));
+    let mut shapes = records().filter(|r| r.tag == FOOTNOTE_SHAPE && r.data.len() >= 28);
+    let default_foot = r##"<hp:footNotePr><hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar=")" supscript="0"/><hp:noteLine length="-1" type="SOLID" width="0.12 mm" color="#000000"/><hp:noteSpacing betweenNotes="850" belowLine="567" aboveLine="850"/><hp:numbering type="CONTINUOUS" newNum="1"/><hp:placement place="EACH_COLUMN" beneathText="0"/></hp:footNotePr>"##;
+    let default_end = r##"<hp:endNotePr><hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar=")" supscript="0"/><hp:noteLine length="-1" type="SOLID" width="0.12 mm" color="#000000"/><hp:noteSpacing betweenNotes="0" belowLine="0" aboveLine="0"/><hp:numbering type="CONTINUOUS" newNum="1"/><hp:placement place="END_OF_DOCUMENT" beneathText="0"/></hp:endNotePr>"##;
+    let foot = shapes.next().map(|r| note_shape(&r.data, "footNotePr"));
+    let end = shapes.next().map(|r| note_shape(&r.data, "endNotePr"));
+    out.push_str(foot.as_deref().unwrap_or(default_foot));
+    out.push_str(end.as_deref().unwrap_or(default_end));
     // PAGE_BORDER_FILL: u32 attr, 4 × u16 offsets (L R T B), u16 fill id;
     // one record each for both / even / odd pages, in that order.
     let borders: Vec<_> = records()
@@ -312,6 +366,48 @@ pub(crate) fn sec_pr_from_hwp5_records(section: &Section) -> Option<String> {
         None => out.push_str(super::columns::SINGLE),
     }
     Some(out)
+}
+
+/// FOOTNOTE_SHAPE: u32 property, user, prefix and suffix character,
+/// u16 first number, i32 line length, u16 space above and below the
+/// line and between notes, u8 line type, u8 line width, u32 colour.
+fn note_shape(d: &[u8], tag: &str) -> String {
+    let h = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
+    let char = |i: usize| {
+        let c = char::from_u32(u32::from(h(i))).filter(|c| *c >= ' ');
+        c.map(|c| escape_xml(&c.to_string())).unwrap_or_default()
+    };
+    let p = u32::from(h(0)) | u32::from(h(2)) << 16;
+    let foot = tag == "footNotePr";
+    let place = match (foot, p >> 8 & 3) {
+        (true, 1) => "MERGED_COLUMN",
+        (true, 2) => "RIGHT_MOST_COLUMN",
+        (true, _) => "EACH_COLUMN",
+        (false, 1) => "END_OF_SECTION",
+        (false, _) => "END_OF_DOCUMENT",
+    };
+    format!(
+        concat!(
+            r#"<hp:{tag}><hp:autoNumFormat type="{format}" userChar="{user}" prefixChar="{prefix}" suffixChar="{suffix}" supscript="{sup}"/>"#,
+            r##"<hp:noteLine length="{length}" type="{line}" width="{width} mm" color="#{r:02X}{g:02X}{b:02X}"/>"##,
+            r#"<hp:noteSpacing betweenNotes="{between}" belowLine="{below}" aboveLine="{above}"/>"#,
+            r#"<hp:numbering type="{numbering}" newNum="{first}"/>"#,
+            r#"<hp:placement place="{place}" beneathText="{beneath}"/></hp:{tag}>"#,
+        ),
+        tag = tag,
+        format = super::shape::number_format(p),
+        user = char(4), prefix = char(6), suffix = char(8),
+        sup = p >> 12 & 1,
+        length = i32::from_le_bytes([d[12], d[13], d[14], d[15]]),
+        line = super::columns::line_type(d[22]),
+        width = super::columns::line_width(d[23]),
+        r = d[24], g = d[25], b = d[26],
+        between = h(20), below = h(18), above = h(16),
+        numbering = match p >> 10 & 3 { 1 => "ON_SECTION", 2 if foot => "ON_PAGE", _ => "CONTINUOUS" },
+        first = h(10).max(1),
+        place = place,
+        beneath = p >> 13 & 1,
+    )
 }
 
 /// Default A4-portrait section properties paragraph. Page size and
@@ -345,7 +441,7 @@ const SEC_PR_PARAGRAPH: &str = concat!(
 /// writer's `entry_bin_id`. Kept local to avoid a cross-module
 /// dep here; the lookup needs the same numeric `bin_id` HWP5 /
 /// HWPX readers store on `PictureControl::bin_id`.
-fn entry_bin_id(entry: &BinaryEntry) -> Option<u16> {
+pub(crate) fn entry_bin_id(entry: &BinaryEntry) -> Option<u16> {
     let stem = entry
         .id
         .split_once('.')
@@ -372,8 +468,14 @@ fn entry_bin_id(entry: &BinaryEntry) -> Option<u16> {
 /// real 37-page document, 2026-07-02. `vertpos` is cumulative within
 /// its list (body flow / cell), so a stale-but-plausible guess is
 /// strictly worse than absence.
-fn render_linesegarray(para: &Paragraph, out: &mut String) {
-    if para.line_segments.is_empty() {
+///
+/// Never one whose lines start past the text, though: Hangul 2014 stops
+/// reading the document right there and shows what it has so far, with
+/// default margins. That happens when something the source counted (a
+/// control takes 8 units) didn't make it into the paragraph.
+fn render_linesegarray(para: &Paragraph, lead: Option<&str>, out: &mut String) {
+    let Some(last) = para.line_segments.iter().map(|s| s.text_start).max() else { return };
+    if last > 0 && last > written_units(para, lead) {
         return;
     }
     out.push_str("<hp:linesegarray>");
@@ -394,6 +496,31 @@ fn render_linesegarray(para: &Paragraph, out: &mut String) {
         }
     }
     out.push_str("</hp:linesegarray>");
+}
+
+/// Length of the paragraph as `textpos` counts it: 8 for a control,
+/// object or tab, 1 for any other UTF-16 unit.
+fn written_units(para: &Paragraph, lead: Option<&str>) -> u32 {
+    let lead = lead.map_or(0, |l| l.matches("<hp:secPr ").count() + l.matches("<hp:colPr ").count());
+    let text: usize = para
+        .text
+        .chars()
+        .map(|c| match c {
+            '\u{FFFC}' => 0,
+            '\t' => 8,
+            c => c.len_utf16(),
+        })
+        .sum();
+    (8 * (lead + inline_content(para).len()) + text) as u32
+}
+
+/// A paragraph list as it stands in a `<hp:subList>`.
+pub(crate) fn list_xml(paragraphs: &[Paragraph]) -> String {
+    let mut out = String::new();
+    for (i, p) in paragraphs.iter().enumerate() {
+        emit_paragraph(p, &mut out, i as u32, &BinLookup::new(), None);
+    }
+    out
 }
 
 fn emit_paragraph(
@@ -444,7 +571,7 @@ fn emit_paragraph(
     // cache-trusting viewers stack all N lines (and the next paragraph)
     // at the same Y — the overlap bug. Falls back to a single Hancom
     // 10pt-on-A4 default only when no layout was captured.
-    render_linesegarray(para, out);
+    render_linesegarray(para, lead, out);
 
     out.push_str("</hp:p>");
 }
@@ -556,12 +683,30 @@ fn emit_run_with_range(
             Inline::Object(ControlKind::Picture(p)) => emit_picture(p, out, bin_lookup),
             // Shapes HWP5 has and the IR doesn't type: a known gap.
             Inline::Object(ControlKind::Unknown { .. }) => {}
-            Inline::Xml(xml) => out.push_str(xml),
+            Inline::Xml(xml) => push_with_images(xml, bin_lookup, out),
         }
     }
     emit_text(slice(from, end), out);
 
     out.push_str("</hp:run>");
+}
+
+/// XML made from HWP5 records (a header with a logo in it) names images
+/// `image1`; the manifest may call them something else.
+fn push_with_images(xml: &str, bin_lookup: &BinLookup, out: &mut String) {
+    const REF: &str = "binaryItemIDRef=\"";
+    let mut rest = xml;
+    while let Some(i) = rest.find(REF) {
+        let (before, after) = rest.split_at(i + REF.len());
+        out.push_str(before);
+        let id = after.split('"').next().unwrap_or("");
+        let known = id
+            .strip_prefix("image")
+            .and_then(|n| bin_lookup.get(&n.parse().ok()?));
+        out.push_str(known.map_or(id, |name| name));
+        rest = &after[id.len()..];
+    }
+    out.push_str(rest);
 }
 
 /// Split on `\n` boundaries, emitting `<hp:lineBreak/>` between
@@ -666,7 +811,7 @@ fn emit_table(t: &TableControl, out: &mut String, bin_lookup: &BinLookup) {
     // Hancom default only for from-scratch tables. A different padding
     // changes each cell's text width → re-wrap.
     let im = if l.is_none() && t.padding == [0; 4] { [141; 4] } else { t.padding };
-    let om = l.map_or([283; 4], |l| l.out_margin);
+    let om = l.map_or([283; 4], |l| super::shape::out_margin(&l));
     out.push_str(&format!(
         concat!(
             r#"<hp:sz width="{w}" widthRelTo="ABSOLUTE" height="{h}" heightRelTo="ABSOLUTE" protect="0"/>"#,
@@ -836,7 +981,7 @@ fn emit_picture(pic: &PictureControl, out: &mut String, bin_lookup: &BinLookup) 
         shell.push(plain_picture(pic, &bin_ref()));
     } else {
         let (bin_id, w, h) = super::section_xml::picture_basics(&shell);
-        if bin_id != pic.bin_id {
+        if bin_id != pic.bin_id || bin_lookup.contains_key(&pic.bin_id) {
             super::shape::set_attr(&mut shell, "hc:img", "binaryItemIDRef", |_| Some(bin_ref()));
         }
         if (w, h) != (pic.width_hwpu, pic.height_hwpu) {
@@ -911,7 +1056,7 @@ fn plain_picture(pic: &PictureControl, bin_ref: &str) -> String {
     )
 }
 
-pub(super) fn escape_xml(s: &str) -> String {
+pub(crate) fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -934,13 +1079,32 @@ fn _type_hint(_r: &CharShapeRun) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hwp_transpiler_core::ir::{Control, ControlKind, Paragraph, Section, TableCell, TableControl};
+    use hwp_transpiler_core::ir::{Control, ControlKind, LineSegment, Paragraph, Section, TableCell, TableControl};
 
     fn para_with_text(text: &str) -> Paragraph {
         Paragraph {
             text: text.into(),
             ..Paragraph::default()
         }
+    }
+
+    #[test]
+    fn no_line_starts_past_the_text() {
+        let lines = |text: &str, starts: &[u32]| {
+            let mut p = para_with_text(text);
+            p.line_segments = starts
+                .iter()
+                .map(|&text_start| LineSegment { text_start, ..LineSegment::default() })
+                .collect();
+            let mut out = String::new();
+            render_linesegarray(&p, None, &mut out);
+            out.matches("<hp:lineseg ").count()
+        };
+        assert_eq!(lines("가나다", &[0, 3]), 2);
+        assert_eq!(lines("가나다", &[0, 4]), 0);
+        // A tab takes 8.
+        assert_eq!(lines("가\t나", &[0, 9]), 2);
+        assert_eq!(lines("", &[0]), 1);
     }
 
     #[test]

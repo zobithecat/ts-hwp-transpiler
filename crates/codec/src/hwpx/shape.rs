@@ -10,8 +10,16 @@ const CTRL_HEADER: u16 = 0x0047;
 const LIST_HEADER: u16 = 0x0048;
 const SHAPE_COMPONENT: u16 = 0x004C;
 const SHAPE_COMPONENT_RECTANGLE: u16 = 0x004F;
+pub(crate) const SHAPE_COMPONENT_PICTURE: u16 = 0x0055;
 
 const SUB_LIST_TAIL: &str = r#"linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">"#;
+
+/// Outer margins the way HWPX has them: 32 bits, so a margin of -1
+/// (they are signed 16-bit in HWP5) is 4294967295. As 65535 it would be
+/// 23 cm and push what follows to the next page.
+pub(crate) fn out_margin(l: &ObjectLayout) -> [u32; 4] {
+    l.out_margin.map(|m| i32::from(m as i16) as u32)
+}
 
 /// `<hp:sz>` / `<hp:pos>` / `<hp:outMargin>` for a placed object.
 fn placement(l: &ObjectLayout) -> String {
@@ -19,7 +27,7 @@ fn placement(l: &ObjectLayout) -> String {
     let pick = |shift: u32, mask: u32, names: &[&'static str], default: &'static str| {
         names.get(((a >> shift) & mask) as usize).copied().unwrap_or(default)
     };
-    let m = l.out_margin;
+    let m = out_margin(l);
     format!(
         concat!(
             r#"<hp:sz width="{w}" widthRelTo="ABSOLUTE" height="{h}" heightRelTo="ABSOLUTE" protect="0"/>"#,
@@ -180,12 +188,7 @@ pub(crate) fn resize_picture(shell: &mut [String], from: (u32, u32), to: (u32, u
 /// Split a picture without a caption where its caption goes.
 pub(crate) fn open_caption(shell: &mut Vec<String>, width: u32) {
     let Some(first) = shell.first_mut() else { return };
-    let Some(at) = first
-        .find("<hp:outMargin")
-        .and_then(|i| first[i..].find("/>").map(|end| i + end + 2))
-    else {
-        return;
-    };
+    let Some(at) = caption_place(first) else { return };
     let rest = first.split_off(at);
     first.push_str(&format!(
         concat!(
@@ -196,6 +199,163 @@ pub(crate) fn open_caption(shell: &mut Vec<String>, width: u32) {
         SUB_LIST_TAIL,
     ));
     shell.insert(1, format!("</hp:subList></hp:caption>{rest}"));
+}
+
+/// Where a caption goes in an object's XML: after its outer margin.
+pub(crate) fn caption_place(xml: &str) -> Option<usize> {
+    let i = xml.find("<hp:outMargin")?;
+    Some(i + xml[i..].find("/>")? + 2)
+}
+
+/// `<hp:caption>` up to its paragraphs and from there on, from the
+/// caption's LIST_HEADER: i32 paragraph count, u32 list property, u32
+/// caption property (bits 0-1 side, 2 full width), u32 width, u16 gap,
+/// u32 text width.
+pub(crate) fn caption_from_hwp5(d: &[u8]) -> [String; 2] {
+    let u = |i: usize| d.get(i..i + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    let open = format!(
+        r#"<hp:caption side="{}" fullSz="{}" width="{}" gap="{}" lastWidth="{}">{}"#,
+        ["LEFT", "RIGHT", "TOP", "BOTTOM"][(u(8) & 3) as usize],
+        u(8) >> 2 & 1,
+        u(12),
+        u(16) & 0xFFFF,
+        u(18),
+        sub_list(u(4), 0, 0),
+    );
+    [open, "</hp:subList></hp:caption>".into()]
+}
+
+/// `<hp:subList>` opening tag from a LIST_HEADER's property.
+pub(crate) fn sub_list(property: u32, width: u32, height: u32) -> String {
+    format!(
+        concat!(
+            r#"<hp:subList id="" {} linkListIDRef="0" linkListNextIDRef="0" "#,
+            r#"textWidth="{}" textHeight="{}" hasTextRef="0" hasNumRef="0">"#,
+        ),
+        list_attrs(property),
+        width,
+        height,
+    )
+}
+
+fn list_attrs(property: u32) -> String {
+    format!(
+        r#"textDirection="{}" lineWrap="{}" vertAlign="{}""#,
+        if property & 7 == 1 { "VERTICAL" } else { "HORIZONTAL" },
+        match (property >> 3) & 3 { 1 => "SQUEEZE", 2 => "KEEP", _ => "BREAK" },
+        match (property >> 5) & 3 { 1 => "CENTER", 2 => "BOTTOM", _ => "TOP" },
+    )
+}
+
+/// HWP5 number format (spec table 134).
+pub(crate) fn number_format(v: u32) -> &'static str {
+    const FORMATS: [&str; 15] = [
+        "DIGIT", "CIRCLED_DIGIT", "ROMAN_CAPITAL", "ROMAN_SMALL", "LATIN_CAPITAL", "LATIN_SMALL",
+        "CIRCLED_LATIN_CAPITAL", "CIRCLED_LATIN_SMALL", "HANGUL_SYLLABLE",
+        "CIRCLED_HANGUL_SYLLABLE", "HANGUL_JAMO", "CIRCLED_HANGUL_JAMO", "HANGUL_PHONETIC",
+        "IDEOGRAPH", "CIRCLED_IDEOGRAPH",
+    ];
+    match v & 0xFF {
+        0x80 => "SYMBOL",
+        0x81 => "USER_CHAR",
+        v => FORMATS.get(v as usize).copied().unwrap_or("DIGIT"),
+    }
+}
+
+/// The image's own size: it closes longer picture records.
+pub(crate) fn image_size(d: &[u8]) -> Option<(u32, u32)> {
+    let tail = d.get(d.len().checked_sub(9)?..).filter(|_| d.len() >= 91)?;
+    let u = |i: usize| u32::from_le_bytes(tail[i..i + 4].try_into().unwrap());
+    Some((u(0), u(4)))
+}
+
+/// `<hp:pic>` from a picture's records, which start at its CTRL_HEADER.
+/// In two parts, for the paragraphs between them, when there is a
+/// `caption`.
+///
+/// SHAPE_COMPONENT_PICTURE: border (u32 colour, i32 width, u32
+/// property), 4 corners (i32 x, y), crop (i32 left, top, right,
+/// bottom), 4 × u16 inner margin, i8 brightness, i8 contrast, u8
+/// effect, u16 image, u8 border alpha, u32 instance, u32 effect flags
+/// and as much data as they call for, u32 image width and height, u8
+/// alpha.
+pub(crate) fn picture_from_hwp5(
+    records: &[Record],
+    bin_id: u16,
+    caption: Option<[String; 2]>,
+) -> Option<Vec<String>> {
+    let head = records.first().filter(|r| r.tag == CTRL_HEADER)?;
+    let layout = ObjectLayout::parse(head.data.get(4..)?)?;
+    let geometry = Geometry::parse(&records.iter().find(|r| r.tag == SHAPE_COMPONENT)?.data)?;
+    let d = &records.iter().find(|r| r.tag == SHAPE_COMPONENT_PICTURE)?.data;
+    let u = |i: usize| Some(u32::from_le_bytes(d.get(i..i + 4)?.try_into().ok()?));
+    let h = |i: usize| Some(u16::from_le_bytes(d.get(i..i + 2)?.try_into().ok()?));
+    let i8_at = |i: usize| d.get(i).map(|b| *b as i8);
+    let head_u32 = |i: usize| {
+        head.data.get(i..i + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+
+    let border = match (u(0)?, u(4)? as i32, u(8)?) {
+        (_, 0, _) => String::new(),
+        (_, _, p) if p & 0x3F == 0 => String::new(),
+        (color, width, property) => line_shape(color, width, property, 0),
+    };
+    let corners: String = (0..4)
+        .map(|i| Some(format!(
+            r#"<hc:pt{i} x="{}" y="{}"/>"#,
+            u(12 + i * 8)? as i32,
+            u(16 + i * 8)? as i32
+        )))
+        .collect::<Option<_>>()?;
+    let (left, top, right, bottom) = (u(44)?, u(48)?, u(52)?, u(56)?);
+    // Without a recorded size, what the crop shows is the best guess
+    // until the image itself is at hand (`objects::size_pictures`).
+    let (dim_w, dim_h) = image_size(d).unwrap_or((right, bottom));
+    let effect = ["REAL_PIC", "GRAY_SCALE", "BLACK_WHITE", "PATTERN8x8"];
+    let comment = head
+        .data
+        .get(44..46)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+        .and_then(|n| head.data.get(46..46 + 2 * n))
+        .map(|b| b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
+        .map(|units| String::from_utf16_lossy(&units).replace('\r', ""))
+        .filter(|t| !t.is_empty() && !t.contains(|c: char| c < ' ' && c != '\n' && c != '\t'))
+        .map(|t| format!("<hp:shapeComment>{}</hp:shapeComment>", escape_xml(&t)))
+        .unwrap_or_default();
+
+    let mut open = format!(
+        concat!(
+            r#"<hp:pic id="{id}" zOrder="{z}" numberingType="{numbering}" {wrap} lock="0" "#,
+            r#"dropcapstyle="None" href="" groupLevel="0" instid="{inst}" reverse="0">"#,
+            r#"{geometry}{border}<hp:imgRect>{corners}</hp:imgRect>"#,
+            r#"<hp:imgClip left="{left}" right="{right}" top="{top}" bottom="{bottom}"/>"#,
+            r#"<hp:inMargin left="{m0}" right="{m1}" top="{m2}" bottom="{m3}"/>"#,
+            r#"<hp:imgDim dimwidth="{dim_w}" dimheight="{dim_h}"/>"#,
+            r#"<hc:img binaryItemIDRef="image{bin_id}" bright="{bright}" contrast="{contrast}" "#,
+            r#"effect="{effect}" alpha="0"/><hp:effects/>{placement}"#,
+        ),
+        id = head_u32(36),
+        z = layout.z_order,
+        numbering = ["NONE", "PICTURE", "TABLE", "EQUATION"][(layout.attribute >> 26 & 3) as usize],
+        wrap = wrap_and_flow(&layout),
+        inst = u(74).unwrap_or(0),
+        geometry = geometry_xml(&geometry, true),
+        m0 = h(60)?, m1 = h(62)?, m2 = h(64)?, m3 = h(66)?,
+        bright = i8_at(68)?,
+        contrast = i8_at(69)?,
+        effect = effect.get(*d.get(70)? as usize).copied().unwrap_or("REAL_PIC"),
+        placement = placement(&layout),
+        border = border, corners = corners, left = left, right = right, top = top,
+        bottom = bottom, dim_w = dim_w, dim_h = dim_h, bin_id = bin_id,
+    );
+    let close = format!("{comment}</hp:pic>");
+    Some(match caption {
+        Some([before, after]) => {
+            open.push_str(&before);
+            vec![open, after + &close]
+        }
+        None => vec![open + &close],
+    })
 }
 
 struct TextFrame {
@@ -344,7 +504,8 @@ fn rect_corners(w: u32, h: u32) -> [(i32, i32); 4] {
     [(0, 0), (w, 0), (w, h), (0, h)]
 }
 
-fn rect_shell(l: &ObjectLayout, g: &Geometry, f: &TextFrame) -> Vec<String> {
+/// `<hp:offset>` … `<hp:renderingInfo>`.
+fn geometry_xml(g: &Geometry, rotate_image: bool) -> String {
     let matrix = |name: &str, m: &[f64; 6]| {
         // Stored values are f32 in disguise often enough that Hancom
         // itself prints them at that precision.
@@ -360,8 +521,28 @@ fn rect_shell(l: &ObjectLayout, g: &Geometry, f: &TextFrame) -> Vec<String> {
         rendering.push_str(&matrix("scaMatrix", &pair[0]));
         rendering.push_str(&matrix("rotMatrix", pair.get(1).unwrap_or(&IDENTITY)));
     }
+    format!(
+        concat!(
+            // Unsigned like the placement's offsets.
+            r#"<hp:offset x="{ox}" y="{oy}"/><hp:orgSz width="{gw}" height="{gh}"/>"#,
+            r#"<hp:curSz width="{cw}" height="{ch}"/>"#,
+            r#"<hp:flip horizontal="{fh}" vertical="{fv}"/>"#,
+            r#"<hp:rotationInfo angle="{angle}" centerX="{cx}" centerY="{cy}" rotateimage="{ri}"/>"#,
+            r#"<hp:renderingInfo>{rendering}</hp:renderingInfo>"#,
+        ),
+        ox = g.offset.0 as u32, oy = g.offset.1 as u32,
+        gw = g.original.0, gh = g.original.1,
+        cw = g.current.0, ch = g.current.1,
+        fh = g.flip & 1,
+        fv = (g.flip >> 1) & 1,
+        angle = g.angle,
+        cx = g.center.0, cy = g.center.1,
+        ri = rotate_image as u8,
+        rendering = rendering,
+    )
+}
 
-    let p = g.line_property;
+fn line_shape(color: u32, width: i32, p: u32, outline: u8) -> String {
     let style = [
         "NONE", "SOLID", "DOT", "DASH", "DASH_DOT", "DASH_DOT_DOT", "LONG_DASH", "CIRCLE",
         "DOUBLE_SLIM", "SLIM_THICK", "THICK_SLIM", "SLIM_THICK_SLIM",
@@ -384,6 +565,27 @@ fn rect_shell(l: &ObjectLayout, g: &Geometry, f: &TextFrame) -> Vec<String> {
         .copied()
         .unwrap_or("MEDIUM_MEDIUM")
     };
+    format!(
+        concat!(
+            r#"<hp:lineShape color="{lc}" width="{lw}" style="{ls}" endCap="{cap}" "#,
+            r#"headStyle="{hs}" tailStyle="{ts}" headfill="{hf}" tailfill="{tf}" "#,
+            r#"headSz="{hz}" tailSz="{tz}" outlineStyle="{os}" alpha="0"/>"#,
+        ),
+        lc = color_hex(color),
+        lw = width,
+        ls = style,
+        cap = if (p >> 6) & 0xF == 0 { "ROUND" } else { "FLAT" },
+        hs = arrow((p >> 10) & 0x3F),
+        ts = arrow((p >> 16) & 0x3F),
+        hz = arrow_size((p >> 22) & 0xF),
+        tz = arrow_size((p >> 26) & 0xF),
+        hf = (p >> 30) & 1,
+        tf = (p >> 31) & 1,
+        os = match outline { 1 => "OUTER", 2 => "INNER", _ => "NORMAL" },
+    )
+}
+
+fn rect_shell(l: &ObjectLayout, g: &Geometry, f: &TextFrame) -> Vec<String> {
     let fill = match g.solid_fill {
         Some((face, hatch, style)) => {
             let face = if face == u32::MAX { "none".into() } else { color_hex(face) };
@@ -411,45 +613,19 @@ fn rect_shell(l: &ObjectLayout, g: &Geometry, f: &TextFrame) -> Vec<String> {
         concat!(
             r#"<hp:rect id="0" zOrder="{z}" numberingType="PICTURE" {wrap} lock="0" "#,
             r#"dropcapstyle="None" href="" groupLevel="0" instid="{inst}" ratio="{ratio}">"#,
-            r#"<hp:offset x="{ox}" y="{oy}"/><hp:orgSz width="{gw}" height="{gh}"/>"#,
-            r#"<hp:curSz width="{cw}" height="{ch}"/>"#,
-            r#"<hp:flip horizontal="{fh}" vertical="{fv}"/>"#,
-            r#"<hp:rotationInfo angle="{angle}" centerX="{cx}" centerY="{cy}" rotateimage="0"/>"#,
-            r#"<hp:renderingInfo>{rendering}</hp:renderingInfo>"#,
-            r#"<hp:lineShape color="{lc}" width="{lw}" style="{ls}" endCap="{cap}" "#,
-            r#"headStyle="{hs}" tailStyle="{ts}" headfill="{hf}" tailfill="{tf}" "#,
-            r#"headSz="{hz}" tailSz="{tz}" outlineStyle="{os}" alpha="0"/>{fill}"#,
+            r#"{geometry}{line}{fill}"#,
             r#"<hp:drawText lastWidth="{last}" name="" editable="0">"#,
-            r#"<hp:subList id="" textDirection="{dir}" lineWrap="{lwrap}" vertAlign="{va}" {tail}"#,
+            r#"<hp:subList id="" {list} {tail}"#,
         ),
         z = l.z_order,
         wrap = wrap_and_flow(l),
         inst = g.instance,
         ratio = g.ratio,
-        ox = g.offset.0, oy = g.offset.1,
-        gw = g.original.0, gh = g.original.1,
-        cw = g.current.0, ch = g.current.1,
-        fh = g.flip & 1,
-        fv = (g.flip >> 1) & 1,
-        angle = g.angle,
-        cx = g.center.0, cy = g.center.1,
-        lc = color_hex(g.line_color),
-        lw = g.line_width,
-        ls = style,
-        cap = if (p >> 6) & 0xF == 0 { "ROUND" } else { "FLAT" },
-        hs = arrow((p >> 10) & 0x3F),
-        ts = arrow((p >> 16) & 0x3F),
-        hz = arrow_size((p >> 22) & 0xF),
-        tz = arrow_size((p >> 26) & 0xF),
-        hf = (p >> 30) & 1,
-        tf = (p >> 31) & 1,
-        os = match g.outline { 1 => "OUTER", 2 => "INNER", _ => "NORMAL" },
+        geometry = geometry_xml(g, false),
+        line = line_shape(g.line_color, g.line_width, g.line_property, g.outline),
         last = f.last_width,
-        dir = if f.property & 7 == 1 { "VERTICAL" } else { "HORIZONTAL" },
-        lwrap = match (f.property >> 3) & 3 { 1 => "SQUEEZE", 2 => "KEEP", _ => "BREAK" },
-        va = match (f.property >> 5) & 3 { 1 => "CENTER", 2 => "BOTTOM", _ => "TOP" },
+        list = list_attrs(f.property),
         tail = SUB_LIST_TAIL,
-        rendering = rendering,
         fill = fill,
     );
     let m = f.margin;

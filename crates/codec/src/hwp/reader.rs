@@ -85,6 +85,7 @@ impl Reader for HwpReader {
 
             doc.unknown_streams.insert(path, bytes);
         }
+        super::objects::size_pictures(&mut doc.sections, &doc.bin_data);
 
         Ok(doc)
     }
