@@ -46,6 +46,7 @@ pub fn parse_cell(rec: &Record) -> Result<TableCell, IrError> {
     let i32_at = |o: usize| i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
 
     Ok(TableCell {
+        name: None,
         para_count: i32_at(0),
         property: u32_at(4),
         col: u16_at(8),
@@ -179,6 +180,7 @@ mod tests {
     fn sample_cell() -> TableCell {
         use hwp_transpiler_core::ir::{Paragraph, TableCell};
         TableCell {
+            name: None,
             para_count: 1,
             property: 0x12345678,
             col: 3,

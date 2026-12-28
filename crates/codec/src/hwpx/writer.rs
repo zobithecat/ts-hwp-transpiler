@@ -410,7 +410,7 @@ fn next_element(text: &str, open: &str, from: usize) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let open = format!(" {name}=\"");
     let start = tag.find(&open)? + open.len();
     let len = tag[start..].find('"')?;
@@ -451,7 +451,8 @@ fn mime_for_manifest(id: &str) -> &'static str {
         Some("bmp") => "image/bmp",
         Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
-        Some("tif") | Some("tiff") => "image/tiff",
+        // As Hancom writes it.
+        Some("tif") | Some("tiff") => "image/tif",
         _ => "application/octet-stream",
     }
 }

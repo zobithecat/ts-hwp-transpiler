@@ -14,15 +14,21 @@
 //! DATA: …
 //! ```
 //!
-//! When `MdOptions::asset_mode == None`, the renderers don't call
-//! into here at all and the footer never appears.
+//! With `MdOptions::asset_mode == None` the human renderer writes no
+//! footer. The LLM one does, without the images: what the document
+//! looks like (`DOC_INFO`, `header.xml`, …) is not a picture, and
+//! without it every table and paragraph loses its format. It sits in
+//! the one file there is, so its data is deflated.
+
+use std::io::Write as _;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flate2::{write::DeflateEncoder, Compression};
 use hwp_transpiler_core::ir::IrDocument;
 
 use crate::asset_pipeline::{encode_for_md, EncodeOpts};
 
-use super::markdown::MdOptions;
+use super::markdown::{AssetMode, MdOptions};
 
 /// Stamped above the table so the importer can locate where the
 /// asset registry begins. Mirrors the format-dispatch comment.
@@ -53,9 +59,26 @@ pub fn assets_block_is_empty(doc: &IrDocument) -> bool {
         && crate::xml_parts::collect(&doc.sections).is_empty()
 }
 
+/// A `DATA:` line and the blank one after it.
+fn push_data(out: &mut String, mime: &str, bytes: &[u8], deflate: bool) {
+    let deflated = deflate.then(|| {
+        let mut e = DeflateEncoder::new(Vec::new(), Compression::default());
+        e.write_all(bytes).and_then(|()| e.finish()).ok()
+    });
+    let (encoding, bytes) = match deflated.as_ref().and_then(Option::as_ref) {
+        Some(d) => ("deflate;base64", d.as_slice()),
+        None => ("base64", bytes),
+    };
+    out.push_str(&format!("DATA: data:{mime};{encoding},"));
+    STANDARD.encode_string(bytes, out);
+    out.push_str("\n\n");
+}
+
 pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
+    const BYTES: &str = "application/octet-stream";
+    let no_images = opts.asset_mode == AssetMode::None && opts.llm.is_some();
     let encoded = encode_for_md(
-        &doc.bin_data,
+        if no_images { &[] } else { &doc.bin_data },
         &EncodeOpts {
             dpi: opts.asset_dpi,
         },
@@ -126,9 +149,7 @@ pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
                 "SECTION_BYTES[id=section-{idx},len={len}]\n",
                 len = bytes.len(),
             ));
-            out.push_str("DATA: data:application/octet-stream;base64,");
-            out.push_str(&STANDARD.encode(bytes));
-            out.push_str("\n\n");
+            push_data(&mut out, BYTES, bytes, no_images);
         }
     }
     // The XML behind the body's `xml=` and `ctrls=` keys, as one JSON
@@ -136,9 +157,7 @@ pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
     if !xml_parts.is_empty() {
         if let Ok(json) = serde_json::to_vec(&xml_parts) {
             out.push_str(&format!("XML_PARTS[count={}]\n", xml_parts.len()));
-            out.push_str("DATA: data:application/octet-stream;base64,");
-            out.push_str(&STANDARD.encode(json));
-            out.push_str("\n\n");
+            push_data(&mut out, BYTES, &json, no_images);
         }
     }
     // Verbatim non-section / non-BinData / non-mimetype streams —
@@ -147,7 +166,8 @@ pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
     // pictures / line layout when these are missing, so the MD
     // round-trip has to ride them along.
     for (name, bytes) in doc.unknown_streams.iter() {
-        if bytes.is_empty() {
+        // The thumbnail is a picture as well.
+        if bytes.is_empty() || no_images && name.contains("PrvImage") {
             continue;
         }
         out.push_str(&format!(
@@ -155,9 +175,7 @@ pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
             name = name,
             len = bytes.len(),
         ));
-        out.push_str("DATA: data:application/octet-stream;base64,");
-        out.push_str(&STANDARD.encode(bytes));
-        out.push_str("\n\n");
+        push_data(&mut out, BYTES, bytes, no_images);
     }
 
     // DocInfo (font_faces / border_fills / char_shapes / para_shapes /
@@ -171,9 +189,7 @@ pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
     if has_doc_info {
         if let Ok(json) = serde_json::to_vec(&doc.doc_info) {
             out.push_str(&format!("DOC_INFO[len={len}]\n", len = json.len()));
-            out.push_str("DATA: data:application/json;base64,");
-            out.push_str(&STANDARD.encode(&json));
-            out.push_str("\n\n");
+            push_data(&mut out, "application/json", &json, no_images);
         }
     }
 

@@ -69,7 +69,7 @@ fn inline_xml(p: &Paragraph, top: bool, open: &mut Vec<(u32, u32)>) -> Vec<Inlin
         } else {
             None
         };
-        out.extend(xml.map(|xml| InlineXml { at, xml }));
+        out.extend(xml.map(|xml| InlineXml { at, xml, char_shape: None }));
     }
     out
 }

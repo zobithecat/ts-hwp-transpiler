@@ -31,6 +31,10 @@ usage: hwp-to-md [OPTIONS] <input.hwp> [output.md | -]
 
 Options:
   --no-assets          Skip binary asset dump; no ![](…) links emitted.
+                       With --llm and neither of the two asset modes
+                       below, only the images are left out: tables,
+                       formatting and captions still come back, with
+                       an empty frame where each picture was.
   --assets-dir=<path>  Write assets to <path> (default: <out>.assets/).
   --llm                Emit LLM-friendly structured Markdown with
                        stable ids instead of the human-readable form.

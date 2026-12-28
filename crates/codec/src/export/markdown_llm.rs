@@ -105,11 +105,7 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
     // Hancom re-runs line layout — correct-by-construction, and the
     // LLM context stays slimmer. Archive exports keep the carry for
     // pixel-fidelity replay of HWP5-sourced layout.
-    // The keys of XML parts lead nowhere without the assets block.
-    let carry = Carry {
-        lineseg: !opts.skip_section_bytes,
-        xml: opts.asset_mode != super::markdown::AssetMode::None,
-    };
+    let carry = Carry { lineseg: !opts.skip_section_bytes };
     let mut out = String::new();
     out.push_str(super::markdown::FORMAT_HEADER_LLM);
     out.push('\n');
@@ -209,7 +205,8 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
         out.pop();
     }
     out.push('\n');
-    if opts.asset_mode == super::markdown::AssetMode::Inline {
+    // Only Split has another file for it.
+    if opts.asset_mode != super::markdown::AssetMode::Split {
         let footer = super::asset_footer::render_assets_block(doc, opts);
         if !footer.is_empty() {
             out.push('\n');
@@ -332,12 +329,13 @@ fn escape_text(s: &str) -> String {
         }
     }
     // Trailing blanks would be eaten by the importer's line trim (and
-    // by most editors); spell them `\s` so they survive.
-    let kept = out.trim_end_matches(' ').len();
-    let trailing = out.len() - kept;
-    out.truncate(kept);
-    for _ in 0..trailing {
-        out.push_str("\\s");
+    // by most editors); spell them `\s` or `\u{3000}` so they survive.
+    let blanks = out.split_off(out.trim_end().len());
+    for c in blanks.chars() {
+        match c {
+            ' ' => out.push_str("\\s"),
+            _ => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+        }
     }
     out
 }
@@ -353,9 +351,14 @@ fn escape_text(s: &str) -> String {
 /// Run starts are stored in raw PARA_TEXT units (a tab or anchor takes
 /// 8); they are mapped to UTF-16 offsets in the returned text.
 ///
+/// A run may hold no text: it gives an element in it its shape, or the
+/// end of the paragraph, which is what an otherwise empty line takes
+/// its height from.
+///
 /// The third part is the `,ctrls=` attribute: the paragraph's XML
 /// parts on the same offsets, or `$` for the end so that a part closing
-/// the text still closes it after an edit.
+/// the text still closes it after an edit. The shape of its run follows
+/// if that isn't the one the text there has.
 fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>, String) {
     const PARA_TEXT: u16 = 0x0043;
     let raw_map = para
@@ -390,30 +393,36 @@ fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>, String) {
         };
         let at = dst_at[(in_text as usize).min(dst_at.len() - 1)];
         match runs.last_mut() {
-            // Two runs landing on one offset: the later one wins.
-            Some(last) if last.0 == at => last.1 = r.char_shape_id,
             Some(last) if last.1 == r.char_shape_id => {}
             _ => runs.push((at, r.char_shape_id)),
         }
     }
     // Marks alone say nothing the records' order doesn't, unless the
     // character shape changes between them. For a paragraph that only
-    // holds a table or picture not even that. Blanks beside one do
+    // holds one table or picture not even that. Blanks beside one do
     // count: they push it aside.
     let sentence = para.controls.iter().any(crate::inline_objects::is_inline_object);
     let marks_only = text.chars().all(|c| c == '\u{FFFC}');
-    if marks_only && (!sentence || runs.len() < 2) {
+    let alone = !sentence && text.chars().count() < 2;
+    if marks_only && (alone || runs.len() < 2) {
         text.clear();
     }
     let mut ctrls: Vec<String> = Vec::new();
     for x in &para.inline_xml {
         let key = crate::xml_parts::key(&x.xml);
-        ctrls.push(match dst_at.get(x.at as usize) {
-            Some(&at) if at < dst => format!("{at}:{key}"),
-            _ => format!("$:{key}"),
+        let at = dst_at.get(x.at as usize).copied().unwrap_or(dst);
+        let place = if at < dst { at.to_string() } else { "$".into() };
+        let here = runs.iter().rev().find(|r| r.0 <= at).map(|r| r.1);
+        ctrls.push(match x.char_shape.filter(|s| here.is_some_and(|h| h != *s)) {
+            Some(shape) => format!("{place}:{key}:{shape}"),
+            None => format!("{place}:{key}"),
         });
     }
     let ctrls = if ctrls.is_empty() { String::new() } else { format!(",ctrls={}", ctrls.join("|")) };
+    // The end stays the end when the text is edited.
+    if let Some(last) = runs.last_mut().filter(|r| r.0 == dst && !text.is_empty()) {
+        last.0 = u32::MAX;
+    }
     (text, runs, ctrls)
 }
 
@@ -422,13 +431,11 @@ fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>, String) {
 struct Carry {
     /// `lineseg=`
     lineseg: bool,
-    /// `xml=` and `ctrls=`
-    xml: bool,
 }
 
 /// What a paragraph's record says beyond its shape ids: style, forced
 /// breaks, and the XML parts in it.
-fn extras_attr(para: &Paragraph, ctrls: &str, carry: Carry) -> String {
+fn extras_attr(para: &Paragraph, ctrls: &str) -> String {
     let mut out = String::new();
     if para.header.style_id != 0 {
         out.push_str(&format!(",style={}", para.header.style_id));
@@ -439,19 +446,21 @@ fn extras_attr(para: &Paragraph, ctrls: &str, carry: Carry) -> String {
     if para.header.column_break_before() {
         out.push_str(",column_break=1");
     }
-    if carry.xml {
-        out.push_str(ctrls);
-    }
+    out.push_str(ctrls);
     out
 }
 
-/// `,runs=0:33|5:7` for a paragraph styled with more than one
+/// `,runs=0:33|5:7|$:9` for a paragraph styled with more than one
 /// character shape; empty otherwise (`char_shape=` already says it).
+/// `$` is the end of the text.
 fn runs_attr(runs: &[(u32, u32)]) -> String {
     if runs.len() < 2 {
         return String::new();
     }
-    let body: Vec<String> = runs.iter().map(|(at, id)| format!("{at}:{id}")).collect();
+    let body: Vec<String> = runs
+        .iter()
+        .map(|(at, id)| if *at == u32::MAX { format!("$:{id}") } else { format!("{at}:{id}") })
+        .collect();
     format!(",runs={}", body.join("|"))
 }
 
@@ -516,7 +525,7 @@ fn emit_paragraph(
                 super::super::lineseg_codec::encode(&para.line_segments)
             ));
         }
-        header.push_str(&extras_attr(para, &ctrls, carry));
+        header.push_str(&extras_attr(para, &ctrls));
         // The column layout changes here (the section's opening one is
         // in `sec_pr=`).
         if let Some(data) = columns.last() {
@@ -659,7 +668,10 @@ fn emit_table(
     if t.no_adjust {
         tbl_header.push_str(",no_adjust=1");
     }
-    if carry.xml && t.extra_xml.iter().any(|x| !x.is_empty()) {
+    if t.locked {
+        tbl_header.push_str(",lock=1");
+    }
+    if t.extra_xml.iter().any(|x| !x.is_empty()) {
         let key = crate::xml_parts::key(&crate::xml_parts::join(&t.extra_xml));
         tbl_header.push_str(&format!(",xml={key}"));
     }
@@ -834,6 +846,9 @@ fn emit_cell(
     // because 1 was the skeleton's plain SOLID 0.12mm and the source
     // had richer styles per cell.
     header.push_str(&format!(",border_fill={}", cell.border_fill_id));
+    if let Some(name) = cell.name.as_deref().filter(|n| attr_safe(n)) {
+        header.push_str(&format!(",name={name}"));
+    }
     // Carry the cell's real geometry (HWPUNIT). Without it the
     // importer falls back to evenly-distributing the page width across
     // columns, so a narrow label column (e.g. 9648) balloons to half
@@ -880,7 +895,7 @@ fn emit_inner_paragraphs(
 ) {
     for (pi, p) in paragraphs.iter().enumerate() {
         let (text, runs, ctrls) = llm_text(p);
-        let extras = extras_attr(p, &ctrls, carry);
+        let extras = extras_attr(p, &ctrls);
         let inner_par_path = format!("{path}-p{pi}");
         let has_ctrl = p
             .controls
@@ -919,7 +934,7 @@ fn emit_inner_paragraphs(
                 text = escape_text(&text),
             ));
         }
-        let anchor_extras = lineseg_attr + &extras;
+        let anchor_extras = runs_attr(&runs) + &lineseg_attr + &extras;
         for (ci, ctrl) in p.controls.iter().enumerate() {
             // A paragraph that only anchors a table or picture has no
             // TEXT record to carry its shape ids and lines; hang them
@@ -1040,7 +1055,7 @@ fn emit_figure(
         header.push_str(&format!(",caption_ref=cap-{fig_id}"));
     }
     header.push_str(&hang.attr());
-    if carry.xml && !pic.shell.is_empty() {
+    if !pic.shell.is_empty() {
         let key = crate::xml_parts::key(&crate::xml_parts::join(&pic.shell));
         header.push_str(&format!(",xml={key}"));
     }
