@@ -7,9 +7,10 @@ use crate::ir::{DocInfo, TableCell};
 
 use super::visual::{BorderFillResolver, CellCoord, Rgba, VisualExtract};
 
-/// `BorderFillResolver` backed by `DocInfo.border_fills`. HWP5 uses
-/// 1-based ids (hwplib convention) — id `0` is a reserved "no style"
-/// marker and returns `None`. `id-1` is the slice index.
+/// `BorderFillResolver` backed by `DocInfo.border_fills`. Ids are
+/// 1-based in both HWP5 and HWPX — id `0` is a reserved "no style"
+/// marker and returns `None`. Both readers pad slot 0, so the id is
+/// the slice index.
 pub struct DocInfoResolver<'a> {
     pub doc_info: &'a DocInfo,
 }
@@ -25,7 +26,7 @@ impl<'a> BorderFillResolver for DocInfoResolver<'a> {
         if border_fill_id == 0 {
             return None;
         }
-        let bf = self.doc_info.border_fills.get((border_fill_id as usize) - 1)?;
+        let bf = self.doc_info.border_fills.get(border_fill_id as usize)?;
         let (r, g, b, a) = bf.fill.back_color()?;
         Some(Rgba { r, g, b, a })
     }
@@ -34,7 +35,7 @@ impl<'a> BorderFillResolver for DocInfoResolver<'a> {
         if border_fill_id == 0 {
             return [false; 4];
         }
-        let Some(bf) = self.doc_info.border_fills.get((border_fill_id as usize) - 1)
+        let Some(bf) = self.doc_info.border_fills.get(border_fill_id as usize)
         else {
             return [false; 4];
         };
@@ -66,9 +67,10 @@ mod tests {
     use crate::ir::{BorderFill, Border, Fill};
 
     #[test]
-    fn resolver_reads_color_at_id_minus_one() {
+    fn resolver_reads_color_at_id() {
         let mut doc_info = DocInfo::default();
         // id=1 → yellow fill (first entry)
+        doc_info.border_fills.push(BorderFill::default()); // slot 0 pad
         doc_info.border_fills.push(BorderFill {
             fill: Fill {
                 kind: Fill::KIND_COLOR,
@@ -101,6 +103,7 @@ mod tests {
     fn resolver_maps_border_order_to_classifier_expectations() {
         let mut doc_info = DocInfo::default();
         // left.kind=1, right.kind=0, top.kind=2, bottom.kind=0
+        doc_info.border_fills.push(BorderFill::default()); // slot 0 pad
         doc_info.border_fills.push(BorderFill {
             borders: [
                 Border { kind: 1, ..Border::default() }, // left
@@ -118,6 +121,7 @@ mod tests {
     #[test]
     fn non_color_fill_returns_none_bg() {
         let mut doc_info = DocInfo::default();
+        doc_info.border_fills.push(BorderFill::default()); // slot 0 pad
         doc_info.border_fills.push(BorderFill {
             fill: Fill {
                 kind: Fill::KIND_IMAGE,

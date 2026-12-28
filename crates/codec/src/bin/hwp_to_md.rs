@@ -80,6 +80,10 @@ Options:
                        so an editing agent can point char_shape= at it
                        to render added/modified paragraphs in that
                        colour. Implies --editable.
+  --no-page-markers    Omit the `<!-- 쪽 N/M -->` comments placed
+                       before the paragraph that opens each page
+                       (recovered from the saved layout; on by
+                       default).
   -h, --help           Print this help and exit.
 ";
 
@@ -152,6 +156,7 @@ fn main() -> ExitCode {
         asset_mode: args.asset_mode,
         asset_dpi: args.asset_dpi,
         skip_section_bytes,
+        page_markers: args.page_markers,
     };
     let exported = markdown::to_markdown_export(&doc, &md_opts);
     let md = exported.main;
@@ -271,6 +276,8 @@ struct CliArgs {
     /// the frozen original. Required for edits to take effect. Implied
     /// by `--edit-color`.
     editable: bool,
+    /// Cleared by `--no-page-markers`.
+    page_markers: bool,
 }
 
 #[derive(Debug)]
@@ -310,6 +317,7 @@ fn parse_args(raw: &[String]) -> Result<Option<CliArgs>, String> {
     let mut asset_dpi: Option<u32> = None;
     let mut edit_color: Option<String> = None;
     let mut editable = false;
+    let mut page_markers = true;
 
     let mut i = 0;
     while i < raw.len() {
@@ -333,6 +341,9 @@ fn parse_args(raw: &[String]) -> Result<Option<CliArgs>, String> {
             }
             "--editable" => {
                 editable = true;
+            }
+            "--no-page-markers" => {
+                page_markers = false;
             }
             "--inline-assets" => {
                 if asset_mode == markdown::AssetMode::Split {
@@ -458,6 +469,7 @@ fn parse_args(raw: &[String]) -> Result<Option<CliArgs>, String> {
         asset_dpi,
         edit_color,
         editable,
+        page_markers,
     }))
 }
 

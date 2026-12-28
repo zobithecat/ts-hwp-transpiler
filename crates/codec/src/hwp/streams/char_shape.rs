@@ -227,12 +227,16 @@ mod tests {
         assert!(!cs.italic() && !cs.bold());
         cs.attr = 0x0000_0003;
         assert!(cs.italic() && cs.bold());
-        cs.attr = 1 << 17; // script = 1 (superscript)
+        cs.attr = 1 << 15;
         assert!(cs.is_superscript() && !cs.is_subscript());
-        cs.attr = 2 << 17; // script = 2 (subscript)
+        cs.attr = 1 << 16; // as stored for "CO₂" in real documents
         assert!(!cs.is_superscript() && cs.is_subscript());
-        cs.attr = 1 << 21;
+        cs.attr = 1 << 18;
         assert!(cs.strike());
+        cs.attr = 1 << 21; // emphasis mark, not a strike
+        assert!(!cs.strike());
+        cs.attr = 0x5; // italic + underline below
+        assert!(cs.italic() && cs.underline_kind() == 1);
     }
 
     #[test]

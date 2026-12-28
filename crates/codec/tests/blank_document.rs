@@ -43,7 +43,7 @@ fn blank_document_matches_fixture_shape() {
     assert_eq!(doc.sections.len(), 1);
     assert_eq!(doc.sections[0].paragraphs.len(), 1);
     assert_eq!(doc.doc_info.raw_records.len(), 56);
-    assert_eq!(doc.doc_info.border_fills.len(), 2);
+    assert_eq!(doc.doc_info.border_fills.len(), 3);
     assert_eq!(doc.doc_info.char_shapes.len(), 5);
     assert_eq!(doc.doc_info.para_shapes.len(), 12);
     assert_eq!(doc.doc_info.styles.len(), 14);

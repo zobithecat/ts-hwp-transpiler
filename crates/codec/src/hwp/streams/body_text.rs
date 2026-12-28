@@ -174,6 +174,9 @@ fn parse_paragraph(iter: &mut RecIter, level: u16) -> Result<Paragraph, IrError>
         } else if rec.level == child_lvl + 1 && rec.tag == tag::TABLE {
             if let Some(idx) = pending_table.take() {
                 let mut tc = table::parse(&rec)?;
+                if let ControlKind::Unknown { data, .. } = &para.controls[idx].kind {
+                    tc.layout = hwp_transpiler_core::ir::body::ObjectLayout::parse(data);
+                }
                 para.raw_records.push(rec);
                 parse_table_cells(iter, &mut tc, child_lvl + 1)?;
                 para.controls[idx].kind = ControlKind::Table(tc);
@@ -394,10 +397,13 @@ fn sync_paragraph_records(para: &Paragraph) -> Vec<Record> {
                 // picture markers, hyperlinks, …), so we keep the raw
                 // bytes verbatim. Only when the original was pure
                 // text do we re-emit from `para.text`.
-                let original_lossy = paragraph_text::extract_text(rec)
-                    .map(|s| s.contains('\u{FFFC}'))
-                    .unwrap_or(true);
-                if !original_lossy {
+                //
+                // And only when the text actually changed: an untouched
+                // paragraph keeps its bytes, including each tab's
+                // stored width and leader, which `emit` can't rebuild.
+                let original = paragraph_text::extract_text(rec).ok();
+                let original_lossy = original.as_deref().map_or(true, |s| s.contains('\u{FFFC}'));
+                if !original_lossy && original.as_deref() != Some(para.text.as_str()) {
                     if let Ok(bytes) = paragraph_text::emit(&para.text) {
                         rec.data = bytes;
                     }

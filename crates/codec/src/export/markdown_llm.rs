@@ -115,22 +115,33 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
         ));
     }
     out.push('\n');
+    let mut pages = super::pages::PageMarkers::new(doc, opts.page_markers);
     for (si, section) in doc.sections.iter().enumerate() {
         // Carry the source `<hp:secPr>` verbatim (base64 — it's XML,
         // full of the delimiters the record syntax uses). Editable
         // exports have no SECTION_BYTES to salvage geometry from, so
         // without this the rebuilt section falls back to A4-default
         // margins and every line re-wraps at the wrong body width.
+        // HWP5 sources keep the page geometry in PAGE_DEF records
+        // instead; turn those into the same carrier so the md path
+        // doesn't fall back to default margins.
+        let hwp5_sec_pr = match section.sec_pr_xml {
+            Some(_) => None,
+            None => crate::hwpx::section_writer::sec_pr_from_hwp5_records(section),
+        };
         let sec_pr_attr = section
             .sec_pr_xml
             .as_deref()
+            .or(hwp5_sec_pr.as_deref())
             .map(|xml| format!(",sec_pr={}", STANDARD.encode(xml)))
             .unwrap_or_default();
         line(&mut out, &format!("SECTION[id=sec-{si}{sec_pr_attr}]"));
         out.push('\n');
         for (pi, para) in section.paragraphs.iter().enumerate() {
             let par_path = format!("s{si}-p{pi}");
+            let start = out.len();
             emit_paragraph(doc, para, &mut out, &llm, &par_path, carry_lineseg);
+            pages.mark_paragraph(si, pi, &mut out, start);
         }
     }
     while out.ends_with('\n') {
@@ -259,7 +270,76 @@ fn escape_text(s: &str) -> String {
             _ => out.push(c),
         }
     }
+    // Trailing blanks would be eaten by the importer's line trim (and
+    // by most editors); spell them `\s` so they survive.
+    let kept = out.trim_end_matches(' ').len();
+    let trailing = out.len() - kept;
+    out.truncate(kept);
+    for _ in 0..trailing {
+        out.push_str("\\s");
+    }
     out
+}
+
+/// Paragraph text for a TEXT record plus its character-shape runs
+/// re-based onto that text.
+///
+/// Whitespace is kept as authored: forms indent with leading spaces
+/// and pad with runs of them, so trimming or squeezing moves every
+/// line break. Object anchors and soft hyphens are dropped. Run starts
+/// are stored in raw PARA_TEXT units (a tab or anchor takes 8); they
+/// are mapped to UTF-16 offsets in the returned text.
+fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>) {
+    const PARA_TEXT: u16 = 0x0043;
+    let raw_map = para
+        .raw_records
+        .iter()
+        .find(|r| r.tag == PARA_TEXT)
+        .map(crate::hwp::streams::paragraph_text::raw_to_text_offsets);
+    let mut text = String::with_capacity(para.text.len());
+    // UTF-16 offset in `para.text` → offset in `text`.
+    let mut dst_at = Vec::with_capacity(para.text.len() + 1);
+    let mut dst = 0u32;
+    for c in para.text.chars() {
+        for _ in 0..c.len_utf16() {
+            dst_at.push(dst);
+        }
+        if matches!(c, '\u{FFFC}' | '\u{00AD}') {
+            continue;
+        }
+        let c = super::markdown::translate_pua_bullet(c).unwrap_or(c);
+        text.push(c);
+        dst += c.len_utf16() as u32;
+    }
+    dst_at.push(dst);
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for r in &para.char_shape_runs {
+        let in_text = match &raw_map {
+            Some(m) if !m.is_empty() => m[(r.start as usize).min(m.len() - 1)],
+            _ => r.start,
+        };
+        let at = dst_at[(in_text as usize).min(dst_at.len() - 1)];
+        match runs.last_mut() {
+            // Two runs landing on one offset: the later one wins.
+            Some(last) if last.0 == at => last.1 = r.char_shape_id,
+            Some(last) if last.1 == r.char_shape_id => {}
+            _ => runs.push((at, r.char_shape_id)),
+        }
+    }
+    if text.trim().is_empty() {
+        text.clear();
+    }
+    (text, runs)
+}
+
+/// `,runs=0:33|5:7` for a paragraph styled with more than one
+/// character shape; empty otherwise (`char_shape=` already says it).
+fn runs_attr(runs: &[(u32, u32)]) -> String {
+    if runs.len() < 2 {
+        return String::new();
+    }
+    let body: Vec<String> = runs.iter().map(|(at, id)| format!("{at}:{id}")).collect();
+    format!(",runs={}", body.join("|"))
 }
 
 fn emit_paragraph(
@@ -270,7 +350,7 @@ fn emit_paragraph(
     path: &str,
     carry_lineseg: bool,
 ) {
-    let text = super::markdown::clean_text(&para.text);
+    let (text, runs) = llm_text(para);
     let has_text = !text.is_empty();
     // Every paragraph gets a PARAGRAPH record — text paragraphs (with
     // a TEXT line), blank paragraphs (vertical rhythm, no TEXT line),
@@ -309,6 +389,7 @@ fn emit_paragraph(
             .map(|r| r.char_shape_id)
             .unwrap_or(0);
         header.push_str(&format!(",char_shape={}", first_run_shape));
+        header.push_str(&runs_attr(&runs));
         // Carry the real line layout so the HWPX writer emits the
         // exact `<hp:lineseg>` geometry instead of a single seed.
         // Needed even for single-line paragraphs: the seed's 1000-unit
@@ -336,7 +417,7 @@ fn emit_paragraph(
         let ctrl_path = format!("{path}-c{ci}");
         match &c.kind {
             ControlKind::Table(t) => {
-                emit_table(doc, t, out, llm, &ctrl_path, &para.text, carry_lineseg);
+                emit_table(doc, t, out, llm, &ctrl_path, &para.text, carry_lineseg, None);
             }
             ControlKind::Picture(p) => {
                 emit_figure(p, c.caption_text.as_deref(), out);
@@ -357,10 +438,14 @@ fn emit_table(
     path: &str,
     owner_para_text: &str,
     carry_lineseg: bool,
+    anchor: Option<(u16, u32)>,
 ) {
     let tbl_id = format!("tbl-{path}");
     let mut tbl_header =
         format!("TABLE[id={tbl_id},rows={},cols={}", t.rows, t.cols);
+    if let Some((ps, cs)) = anchor {
+        tbl_header.push_str(&format!(",anchor={ps}:{cs}"));
+    }
     if llm.domain_hints {
         let domain = infer_table_domain(t, owner_para_text);
         if domain != TableDomain::Unknown {
@@ -381,6 +466,26 @@ fn emit_table(
     if t.cell_spacing != 0 {
         tbl_header.push_str(&format!(",cell_spacing={}", t.cell_spacing));
     }
+    // HWP5 object placement (inline vs floating, offsets, outer
+    // margin) and the table attribute (page-split mode, repeated
+    // header row). Without them every table comes back inline with
+    // default margins and the document re-paginates.
+    if let Some(l) = &t.layout {
+        tbl_header.push_str(&format!(
+            ",attr={},layout={}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            t.attribute,
+            l.attribute,
+            l.vert_offset,
+            l.horz_offset,
+            l.width,
+            l.height,
+            l.z_order,
+            l.out_margin[0],
+            l.out_margin[1],
+            l.out_margin[2],
+            l.out_margin[3]
+        ));
+    }
     tbl_header.push(']');
     line(out, &tbl_header);
 
@@ -399,7 +504,7 @@ fn emit_table(
     for (ci, cell) in t.cells.iter().enumerate() {
         let cell_path = format!("{path}-r{}c{}", cell.row, cell.col);
         let role = roles.get(ci).copied();
-        emit_cell(doc, cell, out, llm, &cell_path, role, carry_lineseg);
+        emit_cell(doc, cell, out, llm, &cell_path, role, carry_lineseg, t.layout.is_some());
     }
     line(out, &format!("END TABLE[{tbl_id}]"));
     out.push('\n');
@@ -530,6 +635,7 @@ fn emit_cell(
     path: &str,
     role: Option<CellRole>,
     carry_lineseg: bool,
+    hwp5_source: bool,
 ) {
     let cell_id = format!("cell-{path}");
     let mut header = format!(
@@ -567,11 +673,25 @@ fn emit_cell(
     if cell.text_width_hwpu > 0 {
         header.push_str(&format!(",text_width={}", cell.text_width_hwpu));
     }
+    // HWP5 cells: the list-header property (vertical align, header
+    // row, own-margin flag), the cell's own padding and the authored
+    // minimum height. The height rule above is about HWPX sources,
+    // whose stored heights are laid-out ones.
+    if hwp5_source {
+        header.push_str(&format!(",prop={}", cell.property));
+        if cell.height_hwpu > 0 {
+            header.push_str(&format!(",height={}", cell.height_hwpu));
+        }
+        let p = cell.padding_hwpu;
+        if p != [0; 4] {
+            header.push_str(&format!(",pad={}:{}:{}:{}", p[0], p[1], p[2], p[3]));
+        }
+    }
     header.push(']');
     line(out, &header);
 
     for (pi, p) in cell.paragraphs.iter().enumerate() {
-        let text = super::markdown::clean_text(&p.text);
+        let (text, runs) = llm_text(p);
         let inner_par_path = format!("{path}-p{pi}");
         let has_ctrl = !p.controls.is_empty();
         if !text.is_empty() || !has_ctrl {
@@ -600,7 +720,8 @@ fn emit_cell(
                 String::new()
             };
             line(out, &format!(
-                "TEXT[par-{inner_par_path},para_shape={ps},char_shape={cs}{lineseg_attr}]: {text}",
+                "TEXT[par-{inner_par_path},para_shape={ps},char_shape={cs}{runs}{lineseg_attr}]: {text}",
+                runs = runs_attr(&runs),
                 ps = p.header.para_shape_id,
                 text = escape_text(&text),
             ));
@@ -609,7 +730,16 @@ fn emit_cell(
             let inner_ctrl_path = format!("{inner_par_path}-c{ci}");
             match &ctrl.kind {
                 ControlKind::Table(nested) => {
-                    emit_table(doc, nested, out, llm, &inner_ctrl_path, &p.text, carry_lineseg);
+                    // A cell paragraph that only anchors a table has
+                    // no TEXT record to carry its shape ids; hang them
+                    // on the nested TABLE instead.
+                    let anchor = text.is_empty().then(|| {
+                        let cs = p.char_shape_runs.first().map_or(0, |r| r.char_shape_id);
+                        (p.header.para_shape_id, cs)
+                    });
+                    emit_table(
+                        doc, nested, out, llm, &inner_ctrl_path, &p.text, carry_lineseg, anchor,
+                    );
                 }
                 ControlKind::Picture(pic) => {
                     emit_figure(pic, ctrl.caption_text.as_deref(), out);
@@ -1002,6 +1132,7 @@ mod tests {
     fn label_cell_is_never_editable() {
         use hwp_transpiler_core::ir::{BorderFill, Fill};
         let mut doc = IrDocument::default();
+        doc.doc_info.border_fills.push(BorderFill::default()); // slot 0 pad
         doc.doc_info.border_fills.push(BorderFill {
             fill: Fill {
                 kind: Fill::KIND_COLOR,
@@ -1264,6 +1395,7 @@ mod tests {
         use hwp_transpiler_core::ir::{BorderFill, Fill};
         // DocInfo has one yellow border-fill at id=1. Cell references it.
         let mut doc = IrDocument::default();
+        doc.doc_info.border_fills.push(BorderFill::default()); // slot 0 pad
         doc.doc_info.border_fills.push(BorderFill {
             fill: Fill {
                 kind: Fill::KIND_COLOR,
@@ -1314,6 +1446,7 @@ mod tests {
     fn dark_fill_cell_gets_header_role() {
         use hwp_transpiler_core::ir::{BorderFill, Fill};
         let mut doc = IrDocument::default();
+        doc.doc_info.border_fills.push(BorderFill::default()); // slot 0 pad
         doc.doc_info.border_fills.push(BorderFill {
             fill: Fill {
                 kind: Fill::KIND_COLOR,

@@ -882,7 +882,7 @@ fn fixture_border_fills_populate_and_roundtrip() {
         .expect("IdMappings missing");
     let id_map = id_mappings::parse(id_rec).expect("parse IdMappings");
     assert_eq!(
-        doc.doc_info.border_fills.len() as u32,
+        doc.doc_info.border_fills.len() as u32 - 1, // slot 0 is the id-0 pad
         id_map.border_fill,
         "BorderFill slot count must match IdMappings"
     );

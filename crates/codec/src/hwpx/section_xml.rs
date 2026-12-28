@@ -145,6 +145,18 @@ fn parse_paragraph<R: BufRead>(
                 }
                 _ => skip_until_close(reader, e.name().as_ref())?,
             },
+            // `<hp:run charPrIDRef="35"/>` — a run with no content.
+            // On an empty paragraph it is the only thing that says
+            // which font (so which line height) the blank line has.
+            Event::Empty(e) if local_name(&e) == "run" => {
+                let shape_id = u32_attr(&e, "charPrIDRef").unwrap_or(0);
+                if para.char_shape_runs.last().map(|r| r.char_shape_id) != Some(shape_id) {
+                    para.char_shape_runs.push(CharShapeRun {
+                        start: utf16_len(&para.text),
+                        char_shape_id: shape_id,
+                    });
+                }
+            }
             Event::Empty(_) | Event::Text(_) | Event::CData(_) => {}
             Event::Eof => {
                 return Err(IrError::Invalid(
@@ -358,6 +370,21 @@ fn parse_table<R: BufRead>(
         cell_spacing: u32_attr(start, "cellSpacing").unwrap_or(0) as i16,
         ..TableControl::default()
     };
+    // Placement, split mode and header repeat, packed into the same
+    // bit layout the HWP5 reader produces so the writer and the
+    // Markdown carrier treat both sources alike.
+    table.attribute = match string_attr(start, "pageBreak").as_deref() {
+        Some("CELL") => 2,
+        Some("TABLE") => 1,
+        _ => 0,
+    } | (u32_attr(start, "repeatHeader").unwrap_or(0) & 1) << 2;
+    let mut layout = hwp_transpiler_core::ir::body::ObjectLayout {
+        z_order: i32_attr(start, "zOrder").unwrap_or(0),
+        attribute: index_of(start, "textWrap", &["SQUARE", "TOP_AND_BOTTOM", "BEHIND_TEXT", "IN_FRONT_OF_TEXT"]) << 21
+            | index_of(start, "textFlow", &["BOTH_SIDES", "LEFT_ONLY", "RIGHT_ONLY", "LARGEST_ONLY"]) << 24,
+        ..Default::default()
+    };
+    let mut has_pos = false;
 
     let mut buf = Vec::new();
     loop {
@@ -386,6 +413,32 @@ fn parse_table<R: BufRead>(
                     u32_attr(&e, "bottom").unwrap_or(0) as i16,
                 ];
             }
+            Event::Empty(e) if local_name(&e) == "sz" => {
+                layout.width = u32_attr(&e, "width").unwrap_or(0);
+                layout.height = u32_attr(&e, "height").unwrap_or(0);
+            }
+            Event::Empty(e) if local_name(&e) == "pos" => {
+                has_pos = true;
+                let bit = |name: &str, at: u32| (u32_attr(&e, name).unwrap_or(0) & 1) << at;
+                layout.attribute |= bit("treatAsChar", 0)
+                    | bit("affectLSpacing", 2)
+                    | bit("flowWithText", 13)
+                    | bit("allowOverlap", 14)
+                    | index_of(&e, "vertRelTo", &["PAPER", "PAGE", "PARA"]) << 3
+                    | index_of(&e, "vertAlign", &["TOP", "CENTER", "BOTTOM", "INSIDE", "OUTSIDE"]) << 5
+                    | index_of(&e, "horzRelTo", &["PAPER", "PAGE", "COLUMN", "PARA"]) << 8
+                    | index_of(&e, "horzAlign", &["LEFT", "CENTER", "RIGHT", "INSIDE", "OUTSIDE"]) << 10;
+                layout.vert_offset = i32_attr(&e, "vertOffset").unwrap_or(0);
+                layout.horz_offset = i32_attr(&e, "horzOffset").unwrap_or(0);
+            }
+            Event::Empty(e) if local_name(&e) == "outMargin" => {
+                layout.out_margin = [
+                    u32_attr(&e, "left").unwrap_or(0) as u16,
+                    u32_attr(&e, "right").unwrap_or(0) as u16,
+                    u32_attr(&e, "top").unwrap_or(0) as u16,
+                    u32_attr(&e, "bottom").unwrap_or(0) as u16,
+                ];
+            }
             Event::Empty(_) | Event::Text(_) | Event::CData(_) => {}
             Event::Eof => {
                 return Err(IrError::Invalid(
@@ -397,6 +450,11 @@ fn parse_table<R: BufRead>(
         buf.clear();
     }
 
+    // Without `<hp:pos>` there is no placement to speak of; leave
+    // `layout` unset so the writer uses its inline-table defaults.
+    if has_pos {
+        table.layout = Some(layout);
+    }
     // `row_cell_counts` isn't surfaced by HWPX (it's an HWP5-only
     // writer concern). Leave as empty — the MD/HTML exporters handle
     // that case via `t.cells` directly.
@@ -447,6 +505,10 @@ fn parse_cell<R: BufRead>(
         col_span: 1,
         row_span: 1,
         border_fill_id,
+        // Same bits as the HWP5 list header: 0 own margin, 3-4 line
+        // wrap, 5-6 vertical align, 18 header (title) cell.
+        property: (u32_attr(start, "hasMargin").unwrap_or(0) & 1)
+            | (u32_attr(start, "header").unwrap_or(0) & 1) << 18,
         ..TableCell::default()
     };
     let mut buf = Vec::new();
@@ -458,7 +520,15 @@ fn parse_cell<R: BufRead>(
         {
             Event::End(e) if local_name_bytes(e.name().as_ref()) == "tc" => break,
             Event::Start(e) => match local_name(&e) {
-                "subList" => parse_cell_paragraphs(reader, &mut cell)?,
+                "subList" => {
+                    cell.property |= index_of(&e, "lineWrap", &["BREAK", "SQUEEZE", "KEEP"]) << 3
+                        | match string_attr(&e, "vertAlign").as_deref() {
+                            Some("TOP") => 0,
+                            Some("BOTTOM") => 2,
+                            _ => 1,
+                        } << 5;
+                    parse_cell_paragraphs(reader, &mut cell)?
+                }
                 _ => skip_until_close(reader, e.name().as_ref())?,
             },
             Event::Empty(e) => match local_name(&e) {
@@ -473,6 +543,14 @@ fn parse_cell<R: BufRead>(
                 "cellSz" => {
                     cell.width_hwpu = u32_attr(&e, "width").unwrap_or(0);
                     cell.height_hwpu = u32_attr(&e, "height").unwrap_or(0);
+                }
+                "cellMargin" => {
+                    cell.padding_hwpu = [
+                        u32_attr(&e, "left").unwrap_or(0) as u16,
+                        u32_attr(&e, "right").unwrap_or(0) as u16,
+                        u32_attr(&e, "top").unwrap_or(0) as u16,
+                        u32_attr(&e, "bottom").unwrap_or(0) as u16,
+                    ];
                 }
                 _ => {}
             },
@@ -650,6 +728,16 @@ fn read_text_content<R: BufRead>(
             Event::CData(c) => {
                 out.push_str(&String::from_utf8_lossy(c.as_ref()));
             }
+            // Hancom nests these inside `<hp:t>`:
+            // `<hp:t>first<hp:lineBreak/>second</hp:t>`.
+            Event::Empty(e) | Event::Start(e) if local_name(&e) == "lineBreak" => out.push('\n'),
+            Event::Empty(e) | Event::Start(e) if local_name(&e) == "tab" => out.push('\t'),
+            Event::Empty(e) | Event::Start(e) if local_name(&e) == "nbSpace" => {
+                out.push('\u{00A0}')
+            }
+            Event::Empty(e) | Event::Start(e) if local_name(&e) == "fwSpace" => {
+                out.push('\u{2003}')
+            }
             Event::End(e) if local_name_bytes(e.name().as_ref()).as_bytes() == local_end => {
                 break;
             }
@@ -669,6 +757,20 @@ fn read_text_content<R: BufRead>(
 /// Parse a numeric attribute. HWPX attributes for sizes and counts
 /// are always decimal integers; non-integer values are treated as
 /// missing.
+/// Signed counterpart of [`u32_attr`] (offsets and z-order can be
+/// negative).
+fn i32_attr(e: &BytesStart<'_>, name: &str) -> Option<i32> {
+    string_attr(e, name)?.trim().parse::<i64>().ok().map(|v| v as i32)
+}
+
+/// Position of attribute `name`'s value in `names`; 0 when absent or
+/// unknown.
+fn index_of(e: &BytesStart<'_>, name: &str, names: &[&str]) -> u32 {
+    string_attr(e, name)
+        .and_then(|v| names.iter().position(|n| *n == v))
+        .unwrap_or(0) as u32
+}
+
 fn u32_attr(e: &BytesStart<'_>, name: &str) -> Option<u32> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == name.as_bytes() {
