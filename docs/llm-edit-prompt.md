@@ -40,7 +40,8 @@
 1. **대괄호 `[ ... ]` 안의 모든 것.** 특히:
    `id=`, `para_shape=`, `char_shape=`, `lineseg=`, `level=`,
    `border_fill=`, `width=`, `text_width=`, `row=`, `col=`,
-   `rowspan=`, `colspan=`, `bin_id=`, `rows=`, `cols=`, `inline=`
+   `rowspan=`, `colspan=`, `bin_id=`, `rows=`, `cols=`, `inline=`,
+   `column_break=`, `col_def=`
    → 값도, 순서도, 콤마도 그대로 둔다.
    (유일한 예외는 아래 "🎨 edit-color" 규칙뿐이다.)
 2. **레코드 줄 자체**: `SECTION[...]`, `PARAGRAPH[...]`, `TABLE[...]`,

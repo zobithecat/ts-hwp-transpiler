@@ -98,6 +98,14 @@ pub fn parse_section_xml(xml: &[u8]) -> Result<Section, IrError> {
         buf.clear();
     }
 
+    // The opening column definition already travels in `sec_pr_xml`.
+    if section.sec_pr_xml.as_deref().is_some_and(|x| x.contains("<hp:colPr")) {
+        if let Some(first) = section.paragraphs.first_mut() {
+            if let Some(i) = first.controls.iter().position(|c| super::columns::definition(c).is_some()) {
+                first.controls.remove(i);
+            }
+        }
+    }
     Ok(section)
 }
 
@@ -124,6 +132,7 @@ fn parse_paragraph<R: BufRead>(
     // Forced page break — the doc's form pages (붙임/첨부) all start
     // with one; dropping it lets them flow onto the previous page.
     para.header.page_break_before = u32_attr(start, "pageBreak").unwrap_or(0) != 0;
+    para.header.set_column_break_before(u32_attr(start, "columnBreak").unwrap_or(0) != 0);
     let mut buf = Vec::new();
 
     loop {
@@ -256,6 +265,11 @@ fn parse_run<R: BufRead>(
                         *section_props = props;
                     }
                 }
+                "ctrl" => {
+                    if let Some(columns) = parse_ctrl(reader)? {
+                        para.controls.push(super::columns::control(columns));
+                    }
+                }
                 _ => skip_until_close(reader, e.name().as_ref())?,
             },
             Event::Empty(e) => {
@@ -273,6 +287,50 @@ fn parse_run<R: BufRead>(
         buf.clear();
     }
     Ok(())
+}
+
+/// Read an `<hp:ctrl>` up to its close, returning the column definition
+/// in it, if that is what it holds.
+fn parse_ctrl<R: BufRead>(reader: &mut Reader<R>) -> Result<Option<Vec<u8>>, IrError> {
+    let mut columns: Option<super::columns::ColPr> = None;
+    let mut depth = 1;
+    let mut buf = Vec::new();
+    while depth > 0 {
+        match reader.read_event_into(&mut buf).map_err(|e| xml_err("ctrl", e))? {
+            Event::Start(e) => {
+                depth += 1;
+                read_columns(&e, &mut columns);
+            }
+            Event::Empty(e) => read_columns(&e, &mut columns),
+            Event::End(_) => depth -= 1,
+            Event::Eof => {
+                return Err(IrError::Invalid("unexpected EOF inside <hp:ctrl>".into()));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(columns.map(|c| c.to_hwp5()))
+}
+
+fn read_columns(e: &BytesStart, columns: &mut Option<super::columns::ColPr>) {
+    let text = |name: &str| string_attr(e, name).unwrap_or_default();
+    let number = |name: &str| u32_attr(e, name).unwrap_or(0);
+    match (local_name(e), columns) {
+        ("colPr", columns) => {
+            *columns = Some(super::columns::ColPr {
+                kind: text("type"),
+                layout: text("layout"),
+                count: number("colCount"),
+                same_size: number("sameSz") != 0,
+                gap: number("sameGap"),
+                ..Default::default()
+            })
+        }
+        ("colLine", Some(c)) => c.line = Some((text("type"), text("width"), text("color"))),
+        ("colSz", Some(c)) => c.sizes.push((number("width"), number("gap"))),
+        _ => {}
+    }
 }
 
 /// Object header attributes every placed element shares.
@@ -725,7 +783,10 @@ fn parse_sub_list<R: BufRead>(reader: &mut Reader<R>) -> Result<Vec<Paragraph>, 
             Event::End(e) if local_name_bytes(e.name().as_ref()) == "subList" => break,
             Event::Start(e) => match local_name(&e) {
                 "p" => {
-                    let para = parse_paragraph(reader, &e, &mut scratch)?;
+                    let mut para = parse_paragraph(reader, &e, &mut scratch)?;
+                    // Hangul leaves one-column definitions in cells;
+                    // columns mean nothing there.
+                    para.controls.retain(|c| super::columns::definition(c).is_none());
                     paragraphs.push(para);
                 }
                 _ => skip_until_close(reader, e.name().as_ref())?,

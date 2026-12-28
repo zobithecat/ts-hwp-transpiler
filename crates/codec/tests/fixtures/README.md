@@ -35,6 +35,7 @@ distribution 등).
 | `litigation-power-of-attorney.hwp` | 표 셀 안 글상자("직인") | 법령 서식, 저작권법 제7조 |
 | `rnd-agreement.hwp` | 구역 3개, 셀 자체 여백 | 법령 서식, 저작권법 제7조 |
 | `employment-certificate.hwp` | 글과 같은 문단에 놓인 표 | 법령 서식, 저작권법 제7조 |
+| `news.hwp` | 2단 편집, 단 나누기 | CC BY 4.0, 리다소프트 |
 
 ## Runner
 

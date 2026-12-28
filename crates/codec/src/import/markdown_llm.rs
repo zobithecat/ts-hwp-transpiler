@@ -335,7 +335,11 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 para_shape_id: para_shape,
                 char_shape_id: char_shape,
                 line_segments,
-                page_break: attrs.get_int("page_break").unwrap_or(0) != 0,
+                breaks: Breaks {
+                    page: attrs.get_int("page_break").unwrap_or(0) != 0,
+                    column: attrs.get_int("column_break").unwrap_or(0) != 0,
+                    columns: attrs.0.get("col_def").and_then(|v| crate::hwpx::columns::decode(v)),
+                },
             };
             continue;
         }
@@ -373,7 +377,8 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 // paragraph the table hangs in.
                 if let Some((ps, cs)) = attrs.0.get("anchor").and_then(|v| v.split_once(':')) {
                     if let (Ok(ps), Ok(cs)) = (ps.trim().parse(), cs.trim().parse()) {
-                        builder.anchor = Some((ps, cs, false));
+                        builder.anchor =
+                            Some(Anchor { para_shape: ps, char_shape: cs, breaks: Breaks::default() });
                     }
                 }
                 stack.push(builder);
@@ -384,13 +389,13 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 // consume it instead of materialising an empty
                 // paragraph via flush.
                 if let State::ExpectingParagraphText {
-                    para_shape_id,
-                    char_shape_id,
-                    page_break,
+                    para_shape_id: para_shape,
+                    char_shape_id: char_shape,
+                    breaks,
                     ..
                 } = std::mem::replace(&mut state, State::Idle)
                 {
-                    builder.anchor = Some((para_shape_id, char_shape_id, page_break));
+                    builder.anchor = Some(Anchor { para_shape, char_shape, breaks });
                 }
                 flush_state(&mut state, &mut current);
                 state = State::InTable(vec![builder]);
@@ -415,16 +420,16 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             // consume its shape ids for the wrapper instead of
             // materialising an empty paragraph. A figure inside a
             // CELL block must not terminate the table being built.
-            let mut fig_anchor: Option<(u32, u32, bool)> = None;
+            let mut fig_anchor: Option<Anchor> = None;
             if matches!(state, State::ExpectingParagraphText { .. }) {
                 if let State::ExpectingParagraphText {
-                    para_shape_id,
-                    char_shape_id,
-                    page_break,
+                    para_shape_id: para_shape,
+                    char_shape_id: char_shape,
+                    breaks,
                     ..
                 } = std::mem::replace(&mut state, State::Idle)
                 {
-                    fig_anchor = Some((para_shape_id, char_shape_id, page_break));
+                    fig_anchor = Some(Anchor { para_shape, char_shape, breaks });
                 }
             }
             if !matches!(state, State::InTable(_)) {
@@ -449,15 +454,8 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 }),
                 caption_text: None,
             });
-            if let Some((ps, cs, pb)) = fig_anchor {
-                wrapper.header.para_shape_id = ps as u16;
-                wrapper.header.page_break_before = pb;
-                if cs != 0 {
-                    wrapper.char_shape_runs.push(CharShapeRun {
-                        start: 0,
-                        char_shape_id: cs,
-                    });
-                }
+            if let Some(anchor) = fig_anchor {
+                anchor.apply(&mut wrapper);
             }
             if let State::InTable(stack) = &mut state {
                 if let Some(builder) = stack.last_mut() {
@@ -508,7 +506,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                     para_shape_id,
                     char_shape_id,
                     line_segments,
-                    page_break,
+                    breaks,
                     runs,
                 } => {
                     let (level, body) = resolve_heading(*explicit_level, &text);
@@ -526,7 +524,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                     if !runs.is_empty() {
                         p.char_shape_runs = std::mem::take(runs);
                     }
-                    p.header.page_break_before = *page_break;
+                    std::mem::take(breaks).apply(&mut p);
                     current.paragraphs.push(p);
                     state = State::Idle;
                 }
@@ -862,6 +860,9 @@ fn copy_header_bits(f: &Paragraph, t: &mut Paragraph) {
     if f.header.page_break_before {
         t.header.page_break_before = true;
     }
+    if f.header.column_break_before() {
+        t.header.set_column_break_before(true);
+    }
     copy_shape_bits(f, t);
 }
 
@@ -972,6 +973,45 @@ fn comparable_text(paragraphs: &[Paragraph], objects: bool) -> String {
     out
 }
 
+/// What a PARAGRAPH record says about page and column flow.
+#[derive(Default)]
+struct Breaks {
+    /// `page_break=1` — start this paragraph on a new page.
+    page: bool,
+    /// `column_break=1` — start it in the next column.
+    column: bool,
+    /// `col_def=` — the column layout from here on.
+    columns: Option<Vec<u8>>,
+}
+
+impl Breaks {
+    fn apply(self, para: &mut Paragraph) {
+        para.header.page_break_before = self.page;
+        para.header.set_column_break_before(self.column);
+        if let Some(data) = self.columns {
+            para.controls.insert(0, crate::hwpx::columns::control(data));
+        }
+    }
+}
+
+/// The paragraph a table or picture lives in, as told by the record
+/// before it.
+struct Anchor {
+    para_shape: u32,
+    char_shape: u32,
+    breaks: Breaks,
+}
+
+impl Anchor {
+    fn apply(self, para: &mut Paragraph) {
+        para.header.para_shape_id = self.para_shape as u16;
+        if self.char_shape != 0 {
+            para.char_shape_runs.push(CharShapeRun { start: 0, char_shape_id: self.char_shape });
+        }
+        self.breaks.apply(para);
+    }
+}
+
 enum State {
     Idle,
     /// `explicit_level` is `Some(N)` when the PARAGRAPH record
@@ -989,8 +1029,7 @@ enum State {
         /// applied to the paragraph so multi-line bodies keep their
         /// per-line geometry instead of collapsing to a single seed.
         line_segments: Vec<LineSegment>,
-        /// `page_break=1` — start this paragraph on a new page.
-        page_break: bool,
+        breaks: Breaks,
         /// `runs=at:id|…` — character-shape runs when the paragraph
         /// uses more than one; empty means `char_shape_id` covers it.
         runs: Vec<CharShapeRun>,
@@ -1038,11 +1077,10 @@ struct LlmTableBuilder {
     attribute: u32,
     layout: Option<hwp_transpiler_core::ir::body::ObjectLayout>,
     /// Anchor-paragraph properties consumed from the PARAGRAPH record
-    /// immediately preceding this table's `TABLE[` record:
-    /// `(para_shape, char_shape, page_break)`. Applied to the wrapper
-    /// paragraph at END TABLE — the anchor's paraShape decides the
-    /// spacing around an inline table.
-    anchor: Option<(u32, u32, bool)>,
+    /// immediately preceding this table's `TABLE[` record. Applied to
+    /// the wrapper paragraph at END TABLE — the anchor's paraShape
+    /// decides the spacing around an inline table.
+    anchor: Option<Anchor>,
     /// `inline=1`: the table hangs in the paragraph before it.
     inline: bool,
     /// Set when this collects a TEXTBOX rather than a TABLE: the shape
@@ -1209,7 +1247,7 @@ fn flush_state(state: &mut State, section: &mut Section) {
             para_shape_id,
             char_shape_id,
             line_segments,
-            page_break,
+            breaks,
             ..
         } => {
             // PARAGRAPH record with no TEXT line — a deliberately
@@ -1224,7 +1262,7 @@ fn flush_state(state: &mut State, section: &mut Section) {
                 char_shape_id,
                 line_segments,
             );
-            p.header.page_break_before = page_break;
+            breaks.apply(&mut p);
             section.paragraphs.push(p);
         }
         State::InTable(mut stack) => {
@@ -1304,22 +1342,15 @@ fn last_or_new(paragraphs: &mut Vec<Paragraph>) -> &mut Paragraph {
 /// Build the anchor paragraph a finished table lives in, applying
 /// any shape ids consumed from the PARAGRAPH record that preceded
 /// the table.
-fn table_wrapper(table: TableControl, anchor: Option<(u32, u32, bool)>) -> Paragraph {
+fn table_wrapper(table: TableControl, anchor: Option<Anchor>) -> Paragraph {
     let mut wrapper = Paragraph::default();
     wrapper.text = "\u{FFFC}".into();
     wrapper.controls.push(Control {
         kind: ControlKind::Table(table),
         caption_text: None,
     });
-    if let Some((ps, cs, pb)) = anchor {
-        wrapper.header.para_shape_id = ps as u16;
-        wrapper.header.page_break_before = pb;
-        if cs != 0 {
-            wrapper.char_shape_runs.push(CharShapeRun {
-                start: 0,
-                char_shape_id: cs,
-            });
-        }
+    if let Some(anchor) = anchor {
+        anchor.apply(&mut wrapper);
     }
     wrapper
 }

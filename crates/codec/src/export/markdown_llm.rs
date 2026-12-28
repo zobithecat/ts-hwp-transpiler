@@ -170,7 +170,8 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
         for (pi, para) in section.paragraphs.iter().enumerate() {
             let par_path = format!("s{si}-p{pi}");
             let start = out.len();
-            emit_paragraph(doc, para, &mut out, &llm, &par_path, carry_lineseg);
+            let columns = crate::hwpx::columns::own_definitions(section, pi);
+            emit_paragraph(doc, para, &mut out, &llm, &par_path, carry_lineseg, &columns);
             pages.mark_paragraph(si, pi, &mut out, start);
         }
     }
@@ -390,6 +391,7 @@ fn emit_paragraph(
     llm: &LlmOptions,
     path: &str,
     carry_lineseg: bool,
+    columns: &[&[u8]],
 ) {
     let (text, runs) = llm_text(para);
     let has_text = !text.is_empty();
@@ -445,6 +447,14 @@ fn emit_paragraph(
         }
         if para.header.page_break_before {
             header.push_str(",page_break=1");
+        }
+        if para.header.column_break_before() {
+            header.push_str(",column_break=1");
+        }
+        // The column layout changes here (the section's opening one is
+        // in `sec_pr=`).
+        if let Some(data) = columns.last() {
+            header.push_str(&format!(",col_def={}", crate::hwpx::columns::encode(data)));
         }
         header.push(']');
         line(out, &header);
