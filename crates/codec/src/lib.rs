@@ -15,3 +15,4 @@ pub mod hwpx;
 pub mod import;
 mod inline_objects;
 pub mod lineseg_codec;
+mod xml_parts;

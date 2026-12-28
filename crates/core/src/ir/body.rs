@@ -118,6 +118,19 @@ pub struct Paragraph {
     /// All non-header records belonging to this paragraph, held verbatim
     /// until their typed encoders land.
     pub raw_records: Vec<Record>,
+    /// HWPX elements in the paragraph that have no typed form: fields,
+    /// automatic numbers, notes, headers, shapes without text.
+    #[serde(default)]
+    pub inline_xml: Vec<InlineXml>,
+}
+
+/// An HWPX element kept as it was written, in document order.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct InlineXml {
+    /// UTF-16 offset in `Paragraph::text` it stands before; anything
+    /// past the text means its end.
+    pub at: u32,
+    pub xml: String,
 }
 
 /// PARA_CHAR_SHAPE (tag 0x0044) entry. Each paragraph has N runs; each run
@@ -167,6 +180,28 @@ impl Default for ControlKind {
     }
 }
 
+impl ControlKind {
+    /// The paragraph lists inside this control: a table's cells, a text
+    /// box's bodies, a picture's caption.
+    pub fn paragraph_lists(&self) -> Vec<&Vec<Paragraph>> {
+        match self {
+            ControlKind::Table(t) => t.cells.iter().map(|c| &c.paragraphs).collect(),
+            ControlKind::TextBox(b) => b.bodies.iter().collect(),
+            ControlKind::Picture(p) => vec![&p.caption],
+            ControlKind::Equation(_) | ControlKind::Unknown { .. } => Vec::new(),
+        }
+    }
+
+    pub fn paragraph_lists_mut(&mut self) -> Vec<&mut Vec<Paragraph>> {
+        match self {
+            ControlKind::Table(t) => t.cells.iter_mut().map(|c| &mut c.paragraphs).collect(),
+            ControlKind::TextBox(b) => b.bodies.iter_mut().collect(),
+            ControlKind::Picture(p) => vec![&mut p.caption],
+            ControlKind::Equation(_) | ControlKind::Unknown { .. } => Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlKind {
     Table(TableControl),
@@ -198,6 +233,14 @@ pub struct TableControl {
     /// tables that didn't come from a document carrying it.
     #[serde(default)]
     pub layout: Option<ObjectLayout>,
+    /// Cell sizes are locked (`<hp:tbl noAdjust="1">`).
+    #[serde(default)]
+    pub no_adjust: bool,
+    /// Children of `<hp:tbl>` without a typed form (caption, zones,
+    /// label sheet), verbatim: those before `<hp:inMargin>`, those
+    /// between it and the rows, those after the rows.
+    #[serde(default)]
+    pub extra_xml: [String; 3],
 }
 
 /// HWP5 "개체 공통 속성" — the common header every placed object
@@ -308,7 +351,7 @@ pub struct TextBoxControl {
     pub bodies: Vec<Vec<Paragraph>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PictureControl {
     /// `binItemID` from the picture's `SHAPE_COMPONENT_PICTURE` record's
     /// `PictureInfo` block. Cross-references `DocInfo.bin_data[i]
@@ -317,6 +360,14 @@ pub struct PictureControl {
     pub bin_id: u16,
     pub width_hwpu: u32,
     pub height_hwpu: u32,
+    /// The `<hp:pic>` element, for its crop, placement and effects. Cut
+    /// in two around the caption's paragraphs when there is a caption;
+    /// empty when the source wasn't HWPX. The three fields above win
+    /// where they say something else.
+    #[serde(default)]
+    pub shell: Vec<String>,
+    #[serde(default)]
+    pub caption: Vec<Paragraph>,
     // Caption text formerly lived here; moved up to `Control.caption_text`
     // so non-picture gsos (line / rectangle / OLE / …) can surface theirs
     // too, with a single IR field rather than one per shape variant.

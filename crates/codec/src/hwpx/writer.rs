@@ -594,6 +594,7 @@ mod tests {
                     bin_id,
                     width_hwpu: 100,
                     height_hwpu: 100,
+                    ..Default::default()
                 }),
                 caption_text: None,
             }],

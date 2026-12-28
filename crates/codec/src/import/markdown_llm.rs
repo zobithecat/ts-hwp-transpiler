@@ -22,18 +22,18 @@
 //! direct entrypoint; `markdown::from_markdown` auto-detects via the
 //! leading `SECTION[id=` sigil and routes here.
 //!
-//! `EQUATION`, `TEXTBOX` and `TABLE[…,inline=1]` records attach to the
-//! paragraph before them; a U+FFFC in its text says where. Any other
-//! `TABLE` gets a paragraph of its own. Caption records aren't
-//! decoded yet — they fall through as ignored lines, which is graceful
-//! but lossy. So does `LATEX`, a rendering of the `SCRIPT` lines that
-//! hold the equation itself.
+//! `EQUATION`, `TEXTBOX` and `TABLE` / `FIGURE[…,inline=1]` records
+//! attach to the paragraph before them; a U+FFFC in its text says where.
+//! Any other `TABLE` or `FIGURE` gets a paragraph of its own. A
+//! `CAPTION[…,body=1]` goes to the picture before it; the text of one
+//! without it (HWP5 sources) becomes a paragraph. `LATEX`, a rendering
+//! of the `SCRIPT` lines that hold the equation itself, is ignored.
 
 use std::collections::HashMap;
 
 use hwp_transpiler_core::ir::{
-    CharShapeRun, Control, ControlKind, EquationControl, IrDocument, IrError, LineSegment,
-    Paragraph, ParagraphHeader, PictureControl, Section, TableCell, TableControl, TextBoxControl,
+    CharShapeRun, Control, ControlKind, EquationControl, InlineXml, IrDocument, IrError,
+    LineSegment, Paragraph, ParagraphHeader, PictureControl, Section, TableCell, TableControl, TextBoxControl,
 };
 
 use crate::asset_pipeline::decode_data_uri_to_binary_entry;
@@ -106,10 +106,19 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
     // without this record every paragraph collapses to default
     // `paraPrIDRef="0"` after round-trip.
     let mut pending_doc_info = false;
+    // `XML_PARTS` and the fragments its `DATA:` line held.
+    let mut pending_xml_parts = false;
+    let mut xml_parts = crate::xml_parts::Parts::new();
+    // `style=` indexes the source's style table; it says nothing about
+    // the synthesised one a text-only import gets.
+    let styled = src.contains("\nDOC_INFO[") || src.contains("UNKNOWN_STREAM[name=Contents/header.xml");
     // `Some(n)` right after an EQUATION record: n SCRIPT lines read.
     let mut script_lines: Option<usize> = None;
     // The export says it lists equations and text boxes (`objects=`).
     let mut objects_listed = false;
+    // Same for captions, and for boxed digits written as they are.
+    let mut captions_listed = false;
+    let mut raw_glyphs = false;
 
     for line in src.lines() {
         let trimmed = line.trim();
@@ -129,6 +138,14 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
         }
 
         if in_assets {
+            if trimmed.starts_with("XML_PARTS[") {
+                pending_xml_parts = true;
+                pending_asset = None;
+                pending_section_idx = None;
+                pending_stream_name = None;
+                pending_doc_info = false;
+                continue;
+            }
             if trimmed.starts_with("ASSET[") {
                 let attrs = parse_attrs(trimmed);
                 let bin_id = attrs.get_int("bin_id").map(|n| n.clamp(0, u16::MAX as i64) as u16);
@@ -176,7 +193,11 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 continue;
             }
             if let Some(uri) = trimmed.strip_prefix("DATA: ") {
-                if let Some(p) = pending_asset.take() {
+                if std::mem::take(&mut pending_xml_parts) {
+                    if let Some(bytes) = decode_octet_stream_data_uri(uri.trim()) {
+                        xml_parts = serde_json::from_slice(&bytes).unwrap_or_default();
+                    }
+                } else if let Some(p) = pending_asset.take() {
                     if let Some(entry) = decode_data_uri_to_binary_entry(uri.trim(), &p.source_id) {
                         doc.bin_data.push(entry);
                     }
@@ -284,7 +305,10 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             } else {
                 current = Section::default();
             }
-            objects_listed |= parse_attrs(trimmed).0.contains_key("objects");
+            let listed = parse_attrs(trimmed).0;
+            objects_listed |= listed.contains_key("objects");
+            captions_listed |= listed.contains_key("captions");
+            raw_glyphs |= listed.contains_key("glyphs");
             // `sec_pr=<base64>` restores the source `<hp:secPr>`
             // verbatim so rebuilt sections keep the original page
             // geometry (margins decide body width → line wrapping).
@@ -335,11 +359,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 para_shape_id: para_shape,
                 char_shape_id: char_shape,
                 line_segments,
-                breaks: Breaks {
-                    page: attrs.get_int("page_break").unwrap_or(0) != 0,
-                    column: attrs.get_int("column_break").unwrap_or(0) != 0,
-                    columns: attrs.0.get("col_def").and_then(|v| crate::hwpx::columns::decode(v)),
-                },
+                extras: Extras::parse(&attrs, styled),
             };
             continue;
         }
@@ -359,6 +379,8 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             }
             builder.cell_spacing = attrs.get_int("cell_spacing").unwrap_or(0) as i16;
             builder.attribute = attrs.get_int("attr").unwrap_or(0) as u32;
+            builder.no_adjust = attrs.get_int("no_adjust").unwrap_or(0) != 0;
+            builder.xml = attrs.0.get("xml").cloned().unwrap_or_default();
             if let Some(v) = attrs.0.get("layout") {
                 builder.layout = parse_layout_attr(v);
             }
@@ -375,12 +397,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 // owning CELL block. Push; END TABLE pops and attaches.
                 // `anchor=ps:cs` carries the shape ids of the cell
                 // paragraph the table hangs in.
-                if let Some((ps, cs)) = attrs.0.get("anchor").and_then(|v| v.split_once(':')) {
-                    if let (Ok(ps), Ok(cs)) = (ps.trim().parse(), cs.trim().parse()) {
-                        builder.anchor =
-                            Some(Anchor { para_shape: ps, char_shape: cs, breaks: Breaks::default() });
-                    }
-                }
+                builder.anchor = Anchor::parse(&attrs, styled);
                 stack.push(builder);
             } else {
                 // A PARAGRAPH record immediately before TABLE is the
@@ -391,11 +408,11 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 if let State::ExpectingParagraphText {
                     para_shape_id: para_shape,
                     char_shape_id: char_shape,
-                    breaks,
+                    extras,
                     ..
                 } = std::mem::replace(&mut state, State::Idle)
                 {
-                    builder.anchor = Some(Anchor { para_shape, char_shape, breaks });
+                    builder.anchor = Some(Anchor { para_shape, char_shape, extras });
                 }
                 flush_state(&mut state, &mut current);
                 state = State::InTable(vec![builder]);
@@ -403,7 +420,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             continue;
         }
 
-        if trimmed.starts_with("END TABLE") || trimmed.starts_with("END TEXTBOX") {
+        if ["END TABLE", "END TEXTBOX", "END CAPTION"].iter().any(|end| trimmed.starts_with(end)) {
             if let State::InTable(stack) = &mut state {
                 if let Some(builder) = stack.pop() {
                     close_builder(builder, stack.last_mut(), &mut current);
@@ -416,25 +433,6 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
         }
 
         if trimmed.starts_with("FIGURE[") {
-            // A preceding PARAGRAPH record is this figure's anchor —
-            // consume its shape ids for the wrapper instead of
-            // materialising an empty paragraph. A figure inside a
-            // CELL block must not terminate the table being built.
-            let mut fig_anchor: Option<Anchor> = None;
-            if matches!(state, State::ExpectingParagraphText { .. }) {
-                if let State::ExpectingParagraphText {
-                    para_shape_id: para_shape,
-                    char_shape_id: char_shape,
-                    breaks,
-                    ..
-                } = std::mem::replace(&mut state, State::Idle)
-                {
-                    fig_anchor = Some(Anchor { para_shape, char_shape, breaks });
-                }
-            }
-            if !matches!(state, State::InTable(_)) {
-                flush_state(&mut state, &mut current);
-            }
             let attrs = parse_attrs(trimmed);
             let bin_id = attrs.get_int("bin_id").map(|n| n.clamp(0, u16::MAX as i64) as u16);
             let width_mm = attrs.get_int("width_mm").unwrap_or(0).max(0) as u32;
@@ -444,17 +442,43 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             // the export side's `hwpunit_to_mm`.
             let width_hwpu = ((width_mm as f64) * 7200.0 / 25.4).round() as u32;
             let height_hwpu = ((height_mm as f64) * 7200.0 / 25.4).round() as u32;
-            let mut wrapper = Paragraph::default();
-            wrapper.text = "\u{FFFC}".into();
-            wrapper.controls.push(Control {
+            let picture = Control {
                 kind: ControlKind::Picture(PictureControl {
                     bin_id: bin_id.unwrap_or(0),
                     width_hwpu,
                     height_hwpu,
+                    shell: attrs.0.get("xml").cloned().into_iter().collect(),
+                    caption: Vec::new(),
                 }),
                 caption_text: None,
-            });
-            if let Some(anchor) = fig_anchor {
+            };
+            if attrs.get_int("inline").unwrap_or(0) != 0 {
+                last_paragraph(&mut state, &mut current).controls.push(picture);
+                continue;
+            }
+            // A preceding PARAGRAPH record is this figure's anchor —
+            // consume its shape ids for the wrapper instead of
+            // materialising an empty paragraph. A figure inside a
+            // CELL block must not terminate the table being built.
+            let mut fig_anchor: Option<Anchor> = None;
+            if matches!(state, State::ExpectingParagraphText { .. }) {
+                if let State::ExpectingParagraphText {
+                    para_shape_id: para_shape,
+                    char_shape_id: char_shape,
+                    extras,
+                    ..
+                } = std::mem::replace(&mut state, State::Idle)
+                {
+                    fig_anchor = Some(Anchor { para_shape, char_shape, extras });
+                }
+            }
+            if !matches!(state, State::InTable(_)) {
+                flush_state(&mut state, &mut current);
+            }
+            let mut wrapper = Paragraph::default();
+            wrapper.text = "\u{FFFC}".into();
+            wrapper.controls.push(picture);
+            if let Some(anchor) = fig_anchor.or_else(|| Anchor::parse(&attrs, styled)) {
                 anchor.apply(&mut wrapper);
             }
             if let State::InTable(stack) = &mut state {
@@ -463,6 +487,22 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 }
             } else {
                 current.paragraphs.push(wrapper);
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("CAPTION[") {
+            // With `body=1`, collect what follows like a one-cell table.
+            if parse_attrs(trimmed).get_int("body").unwrap_or(0) != 0 {
+                let builder = LlmTableBuilder {
+                    caption: true,
+                    pending: Some(PendingCell::default()),
+                    ..LlmTableBuilder::default()
+                };
+                match &mut state {
+                    State::InTable(stack) => stack.push(builder),
+                    _ => state = State::InTable(vec![builder]),
+                }
             }
             continue;
         }
@@ -498,15 +538,15 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             continue;
         }
 
-        if let Some((text, line_ps, line_cs, line_segs, line_runs)) = parse_text_line(trimmed) {
-            let text = unescape_text(text);
+        if let Some(record) = parse_text_line(trimmed, styled) {
+            let text = unescape_text(record.body);
             match &mut state {
                 State::ExpectingParagraphText {
                     explicit_level,
                     para_shape_id,
                     char_shape_id,
                     line_segments,
-                    breaks,
+                    extras,
                     runs,
                 } => {
                     let (level, body) = resolve_heading(*explicit_level, &text);
@@ -516,7 +556,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                     // record (the TEXT line is bare), so prefer the
                     // state's segments and fall back to any on the line.
                     let segs = if line_segments.is_empty() {
-                        line_segs
+                        record.line_segments
                     } else {
                         std::mem::take(line_segments)
                     };
@@ -524,7 +564,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                     if !runs.is_empty() {
                         p.char_shape_runs = std::mem::take(runs);
                     }
-                    std::mem::take(breaks).apply(&mut p);
+                    std::mem::take(extras).apply(&mut p);
                     current.paragraphs.push(p);
                     state = State::Idle;
                 }
@@ -532,18 +572,19 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                     if let Some(builder) = stack.last_mut() {
                         builder.set_pending_text_with_shapes(
                             text,
-                            line_ps,
-                            line_cs,
-                            line_segs,
+                            record.para_shape,
+                            record.char_shape,
+                            record.line_segments,
                         );
-                        if !line_runs.is_empty() {
-                            if let Some(p) = builder
-                                .cells
-                                .last_mut()
-                                .and_then(|c| c.paragraphs.last_mut())
-                            {
-                                p.char_shape_runs = line_runs;
+                        if let Some(p) = builder
+                            .cells
+                            .last_mut()
+                            .and_then(|c| c.paragraphs.last_mut())
+                        {
+                            if !record.runs.is_empty() {
+                                p.char_shape_runs = record.runs;
                             }
+                            record.extras.apply(p);
                         }
                     }
                 }
@@ -551,16 +592,17 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                     // Bare TEXT without a preceding PARAGRAPH marker
                     // — treat as a body paragraph so prose isn't
                     // dropped on the floor.
-                    let mut p = make_paragraph(0, text, line_ps, line_cs, line_segs);
-                    if !line_runs.is_empty() {
-                        p.char_shape_runs = line_runs;
+                    let mut p = make_paragraph(0, text, record.para_shape, record.char_shape, record.line_segments);
+                    if !record.runs.is_empty() {
+                        p.char_shape_runs = record.runs;
                     }
+                    record.extras.apply(&mut p);
                     current.paragraphs.push(p);
                 }
             }
             continue;
         }
-        // CAPTION, LATEX, BREAK… anything else falls through silently
+        // LATEX, BREAK… anything else falls through silently
         // for now.
     }
 
@@ -585,6 +627,9 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
         sections.push(Section::default());
     }
     doc.sections = sections;
+    for section in &mut doc.sections {
+        crate::xml_parts::resolve(&mut section.paragraphs, &xml_parts);
+    }
 
     // Reparse the verbatim-restored Contents/header.xml so doc_info
     // carries the full font/border/charShape/paraShape/style tables
@@ -623,9 +668,19 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
         // Files from before EQUATION / TEXTBOX records existed show none
         // of either; that isn't an edit.
         let objects = objects_listed || crate::inline_objects::count(&section.paragraphs) > 0;
-        if comparable_text(&frozen.paragraphs, objects)
-            != comparable_text(&section.paragraphs, objects)
-        {
+        let captions =
+            captions_listed || crate::inline_objects::count_captions(&section.paragraphs) > 0;
+        let text = |paragraphs: &[Paragraph]| {
+            let text = comparable_text(paragraphs, objects, captions);
+            if raw_glyphs {
+                return text;
+            }
+            // Written when exports still turned boxed digits into ①②③.
+            text.chars()
+                .map(|c| crate::export::markdown::translate_pua_bullet(c).unwrap_or(c))
+                .collect()
+        };
+        if text(&frozen.paragraphs) != text(&section.paragraphs) {
             section.stream_bytes = None;
             // Salvage the original page geometry before discarding
             // the frozen bytes — the rebuilt section must keep the
@@ -746,7 +801,8 @@ fn is_blank(p: &Paragraph) -> bool {
 
 fn strip_visible(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
+        // Exports leave soft hyphens out.
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{FFFC}' | '\u{00AD}'))
         .collect()
 }
 
@@ -911,36 +967,21 @@ fn align_tables(f: &Paragraph, t: &mut Paragraph) {
     }
 }
 
-/// Recursively clear captured line segments (tables included) so the
-/// writer omits `<hp:linesegarray>` and the viewer re-lays-out.
+/// Clear captured line segments, nested ones included, so the writer
+/// omits `<hp:linesegarray>` and the viewer re-lays-out.
 fn wipe_line_segments(paragraphs: &mut [Paragraph]) {
-    for p in paragraphs {
-        p.line_segments.clear();
-        for control in &mut p.controls {
-            match &mut control.kind {
-                ControlKind::Table(table) => {
-                    for cell in &mut table.cells {
-                        wipe_line_segments(&mut cell.paragraphs);
-                    }
-                }
-                ControlKind::TextBox(b) => {
-                    b.bodies.iter_mut().for_each(|b| wipe_line_segments(b))
-                }
-                _ => {}
-            }
-        }
-    }
+    crate::inline_objects::walk_mut(paragraphs, &mut |p| p.line_segments.clear());
 }
 
 /// Concatenated paragraph text (tables included, depth-first, and with
-/// `objects` also equation scripts and text boxes) with
-/// whitespace and U+FFFC object markers stripped — the equality key
+/// `objects` also equation scripts and text boxes, with `captions`
+/// those of pictures) with whitespace and U+FFFC object markers stripped — the equality key
 /// the verify-gate uses to decide whether the body records still
 /// match a frozen `SECTION_BYTES` cache. Whitespace-only edits are
 /// deliberately invisible to this key: false negatives there are
 /// harmless next to losing byte-equal replay on every roundtrip.
-fn comparable_text(paragraphs: &[Paragraph], objects: bool) -> String {
-    fn walk(paragraphs: &[Paragraph], objects: bool, out: &mut String) {
+fn comparable_text(paragraphs: &[Paragraph], objects: bool, captions: bool) -> String {
+    fn walk(paragraphs: &[Paragraph], objects: bool, captions: bool, out: &mut String) {
         for p in paragraphs {
             out.push_str(&strip_visible(&p.text));
             // The records list these ahead of a paragraph's tables.
@@ -953,41 +994,75 @@ fn comparable_text(paragraphs: &[Paragraph], objects: bool) -> String {
                     ControlKind::TextBox(b) => {
                         for body in &b.bodies {
                             out.push('\u{2}');
-                            walk(body, objects, out);
+                            walk(body, objects, captions, out);
                         }
                     }
                     _ => {}
                 }
             }
             for control in &p.controls {
-                if let ControlKind::Table(table) = &control.kind {
-                    for cell in &table.cells {
-                        walk(&cell.paragraphs, objects, out);
+                match &control.kind {
+                    ControlKind::Table(table) => {
+                        for cell in &table.cells {
+                            walk(&cell.paragraphs, objects, captions, out);
+                        }
                     }
+                    ControlKind::Picture(p) if captions && !p.caption.is_empty() => {
+                        out.push('\u{3}');
+                        walk(&p.caption, objects, captions, out);
+                    }
+                    _ => {}
                 }
             }
         }
     }
     let mut out = String::new();
-    walk(paragraphs, objects, &mut out);
+    walk(paragraphs, objects, captions, &mut out);
     out
 }
 
-/// What a PARAGRAPH record says about page and column flow.
+/// What a paragraph's record says beyond its text and shape ids.
 #[derive(Default)]
-struct Breaks {
+struct Extras {
     /// `page_break=1` — start this paragraph on a new page.
     page: bool,
     /// `column_break=1` — start it in the next column.
     column: bool,
     /// `col_def=` — the column layout from here on.
     columns: Option<Vec<u8>>,
+    /// `style=` — index into the source's style table.
+    style: Option<u8>,
+    /// `ctrls=offset:key|…` — XML parts in the text, still as keys.
+    xml: Vec<InlineXml>,
 }
 
-impl Breaks {
+impl Extras {
+    fn parse(attrs: &AttrMap, styled: bool) -> Self {
+        let part = |piece: &str| {
+            let (at, key) = piece.split_once(':')?;
+            let at = if at == "$" { u32::MAX } else { at.parse().ok()? };
+            Some(InlineXml { at, xml: key.to_string() })
+        };
+        Self {
+            page: attrs.get_int("page_break").unwrap_or(0) != 0,
+            column: attrs.get_int("column_break").unwrap_or(0) != 0,
+            columns: attrs.0.get("col_def").and_then(|v| crate::hwpx::columns::decode(v)),
+            style: attrs.get_int("style").filter(|_| styled).and_then(|n| n.try_into().ok()),
+            xml: attrs
+                .0
+                .get("ctrls")
+                .map(|v| v.split('|').filter_map(part).collect())
+                .unwrap_or_default(),
+        }
+    }
+
     fn apply(self, para: &mut Paragraph) {
         para.header.page_break_before = self.page;
         para.header.set_column_break_before(self.column);
+        if let Some(style) = self.style {
+            para.header.style_id = style;
+        }
+        para.inline_xml = self.xml;
         if let Some(data) = self.columns {
             para.controls.insert(0, crate::hwpx::columns::control(data));
         }
@@ -999,16 +1074,27 @@ impl Breaks {
 struct Anchor {
     para_shape: u32,
     char_shape: u32,
-    breaks: Breaks,
+    extras: Extras,
 }
 
 impl Anchor {
+    /// In a cell the table's or picture's own record tells:
+    /// `anchor=ps:cs` and the extras.
+    fn parse(attrs: &AttrMap, styled: bool) -> Option<Self> {
+        let (ps, cs) = attrs.0.get("anchor")?.split_once(':')?;
+        Some(Self {
+            para_shape: ps.trim().parse().ok()?,
+            char_shape: cs.trim().parse().ok()?,
+            extras: Extras::parse(attrs, styled),
+        })
+    }
+
     fn apply(self, para: &mut Paragraph) {
         para.header.para_shape_id = self.para_shape as u16;
         if self.char_shape != 0 {
             para.char_shape_runs.push(CharShapeRun { start: 0, char_shape_id: self.char_shape });
         }
-        self.breaks.apply(para);
+        self.extras.apply(para);
     }
 }
 
@@ -1029,7 +1115,7 @@ enum State {
         /// applied to the paragraph so multi-line bodies keep their
         /// per-line geometry instead of collapsing to a single seed.
         line_segments: Vec<LineSegment>,
-        breaks: Breaks,
+        extras: Extras,
         /// `runs=at:id|…` — character-shape runs when the paragraph
         /// uses more than one; empty means `char_shape_id` covers it.
         runs: Vec<CharShapeRun>,
@@ -1086,6 +1172,11 @@ struct LlmTableBuilder {
     /// Set when this collects a TEXTBOX rather than a TABLE: the shape
     /// around the text. Each cell then holds one text body.
     shell: Option<Vec<String>>,
+    /// Set when this collects a picture's caption.
+    caption: bool,
+    /// `no_adjust=1` and `xml=` of a TABLE.
+    no_adjust: bool,
+    xml: String,
 }
 
 #[derive(Default)]
@@ -1234,6 +1325,8 @@ impl LlmTableBuilder {
             cell_spacing: self.cell_spacing,
             attribute: self.attribute,
             layout: self.layout,
+            no_adjust: self.no_adjust,
+            extra_xml: [self.xml, String::new(), String::new()],
             ..TableControl::default()
         }
     }
@@ -1247,7 +1340,7 @@ fn flush_state(state: &mut State, section: &mut Section) {
             para_shape_id,
             char_shape_id,
             line_segments,
-            breaks,
+            extras,
             ..
         } => {
             // PARAGRAPH record with no TEXT line — a deliberately
@@ -1262,7 +1355,7 @@ fn flush_state(state: &mut State, section: &mut Section) {
                 char_shape_id,
                 line_segments,
             );
-            breaks.apply(&mut p);
+            extras.apply(&mut p);
             section.paragraphs.push(p);
         }
         State::InTable(mut stack) => {
@@ -1283,6 +1376,16 @@ fn close_builder(
     parent: Option<&mut LlmTableBuilder>,
     section: &mut Section,
 ) {
+    if builder.caption {
+        builder.flush_pending();
+        let caption = builder.cells.into_iter().flat_map(|c| c.paragraphs).collect();
+        if let Some(Control { kind: ControlKind::Picture(p), .. }) =
+            owner_of(parent, section).controls.last_mut()
+        {
+            p.caption = caption;
+        }
+        return;
+    }
     if let Some(shell) = builder.shell.take() {
         builder.flush_pending();
         let text_box = Control {
@@ -1318,7 +1421,7 @@ fn owner_of<'a>(
     }
 }
 
-/// The paragraph an EQUATION, TEXTBOX or inline TABLE record belongs
+/// The paragraph an EQUATION, TEXTBOX or inline TABLE / FIGURE belongs
 /// to: the one written last, finishing it first if it is still open.
 fn last_paragraph<'a>(state: &'a mut State, section: &'a mut Section) -> &'a mut Paragraph {
     if matches!(state, State::ExpectingParagraphText { .. }) {
@@ -1516,45 +1619,35 @@ fn unescape_text(s: &str) -> String {
     out
 }
 
-/// Parse a `TEXT[par-PATH,para_shape=N,char_shape=N,lineseg=…]: text`
-/// line into `(text, para_shape, char_shape, line_segments)`.
-/// `para_shape` / `char_shape` are `0` and `line_segments` empty when
-/// the attrs are missing (older exports). Returns `None` for non-TEXT
-/// lines.
-fn parse_text_line(
-    line: &str,
-) -> Option<(&str, u32, u32, Vec<LineSegment>, Vec<CharShapeRun>)> {
-    if let Some(rest) = line.strip_prefix("TEXT: ") {
-        return Some((rest, 0, 0, Vec::new(), Vec::new()));
-    }
-    if line == "TEXT:" {
-        return Some(("", 0, 0, Vec::new(), Vec::new()));
-    }
-    let rest = line.strip_prefix("TEXT[")?;
-    // Empty-body form: the import loop trims each raw line, so an
-    // empty cell paragraph's `TEXT[…]: ` arrives as `TEXT[…]:`.
-    let (attrs_text, body) = match rest.find("]: ") {
-        Some(close) => (&rest[..close], &rest[close + 3..]),
-        None if rest.ends_with("]:") => (&rest[..rest.len() - 2], ""),
-        None => return None,
-    };
-    let mut ps = 0u32;
-    let mut cs = 0u32;
-    let mut segs = Vec::new();
-    let mut runs = Vec::new();
-    for kv in attrs_text.split(',') {
-        let kv = kv.trim();
-        if let Some(v) = kv.strip_prefix("para_shape=") {
-            ps = v.parse().unwrap_or(0);
-        } else if let Some(v) = kv.strip_prefix("char_shape=") {
-            cs = v.parse().unwrap_or(0);
-        } else if let Some(v) = kv.strip_prefix("lineseg=") {
-            segs = crate::lineseg_codec::decode(v);
-        } else if let Some(v) = kv.strip_prefix("runs=") {
-            runs = parse_runs(v);
-        }
-    }
-    Some((body, ps, cs, segs, runs))
+/// A `TEXT: …` or `TEXT[par-PATH,para_shape=N,char_shape=N,…]: …` line.
+/// Attributes a bare or older line doesn't have are 0 or empty.
+struct TextRecord<'a> {
+    body: &'a str,
+    para_shape: u32,
+    char_shape: u32,
+    line_segments: Vec<LineSegment>,
+    runs: Vec<CharShapeRun>,
+    extras: Extras,
+}
+
+/// `None` for lines that are no TEXT record.
+fn parse_text_line(line: &str, styled: bool) -> Option<TextRecord<'_>> {
+    let body = strip_text_prefix(line)?;
+    let bare = !line.starts_with("TEXT[");
+    let attrs = if bare { AttrMap(HashMap::new()) } else { parse_attrs(line) };
+    let id = |name: &str| attrs.get_int(name).and_then(|n| n.try_into().ok()).unwrap_or(0);
+    Some(TextRecord {
+        body,
+        para_shape: id("para_shape"),
+        char_shape: id("char_shape"),
+        line_segments: attrs
+            .0
+            .get("lineseg")
+            .map(|v| crate::lineseg_codec::decode(v))
+            .unwrap_or_default(),
+        runs: attrs.0.get("runs").map(|v| parse_runs(v)).unwrap_or_default(),
+        extras: Extras::parse(&attrs, styled),
+    })
 }
 
 /// Decode `runs=0:33|5:7` (UTF-16 offset : charShape id). Malformed

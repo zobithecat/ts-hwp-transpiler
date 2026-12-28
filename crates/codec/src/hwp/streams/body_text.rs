@@ -289,6 +289,7 @@ fn parse_paragraph(iter: &mut RecIter, level: u16) -> Result<Paragraph, IrError>
                                 bin_id,
                                 width_hwpu: p.width_hwpu,
                                 height_hwpu: p.height_hwpu,
+                                ..Default::default()
                             });
                     }
                 }

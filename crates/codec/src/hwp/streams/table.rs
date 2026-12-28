@@ -73,7 +73,7 @@ pub fn parse(rec: &Record) -> Result<TableControl, IrError> {
         border_fill_id,
         valid_zones,
         cells: Vec::new(),
-        layout: None,
+        ..TableControl::default()
     })
 }
 
@@ -145,7 +145,7 @@ mod tests {
             border_fill_id: 1,
             valid_zones: Vec::new(),
             cells: Vec::new(),
-            layout: None,
+            ..TableControl::default()
         }
     }
 

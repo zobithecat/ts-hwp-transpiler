@@ -41,20 +41,22 @@
    `id=`, `para_shape=`, `char_shape=`, `lineseg=`, `level=`,
    `border_fill=`, `width=`, `text_width=`, `row=`, `col=`,
    `rowspan=`, `colspan=`, `bin_id=`, `rows=`, `cols=`, `inline=`,
-   `column_break=`, `col_def=`
+   `column_break=`, `col_def=`, `page_break=`, `style=`, `anchor=`,
+   `ctrls=`, `xml=`, `no_adjust=`
    → 값도, 순서도, 콤마도 그대로 둔다.
    (유일한 예외는 아래 "🎨 edit-color" 규칙뿐이다.)
 2. **레코드 줄 자체**: `SECTION[...]`, `PARAGRAPH[...]`, `TABLE[...]`,
    `CELL[...]`, `END TABLE[...]`, `FIGURE[...]`, `CAPTION[...]`,
+   `END CAPTION[...]`,
    `EQUATION[...]`, `TEXTBOX[...]`, `TEXTBOX_BODY[...]`,
    `END TEXTBOX[...]` — 삭제·이동·재정렬·추가 금지(아래 예외만).
-   본문 속 `￼` 글자는 수식·글상자·표가 놓인 자리 표시다. 지우지 말고
+   본문 속 `￼` 글자는 수식·글상자·표·그림이 놓인 자리 표시다. 지우지 말고
    문장을 고칠 때 제자리에 남겨 둔다.
 3. **맨 첫 줄 주석** `<!-- hwp-transpiler: format=llm -->`
 4. **첨부(assets) 파일 전체** — `<!-- hwp-transpiler: format=assets -->`로
    시작하는 `.assets.md`, 그리고 본문에 있을 수 있는
    `ASSET[...]` / `DATA:` / `DOC_INFO[...]` / `SECTION_BYTES[...]` /
-   `UNKNOWN_STREAM[...]` 줄. **읽지도 고치지도 마라.** (이미지·레이아웃·
+   `UNKNOWN_STREAM[...]` / `XML_PARTS[...]` 줄. **읽지도 고치지도 마라.** (이미지·레이아웃·
    원본 헤더의 base64 데이터라 훼손 시 문서 전체가 깨진다.)
 5. **`lineseg=` 값**을 "다시 계산"하려 들지 마라. 텍스트를 고쳐서 그
    값이 실제와 안 맞아도 그대로 둔다 — 뷰어가 열 때 알아서 재계산한다.
@@ -95,7 +97,7 @@
 - [ ] 대괄호 `[...]` 안을 하나도 안 바꿨다 (edit-color 예외 제외)
 - [ ] 레코드 줄(SECTION/PARAGRAPH/TABLE/CELL/END TABLE/FIGURE…)을
       추가·삭제·재정렬하지 않았다(명시적 요청 제외)
-- [ ] assets/DATA/DOC_INFO/SECTION_BYTES/UNKNOWN_STREAM은 손대지 않았다
+- [ ] assets/DATA/DOC_INFO/SECTION_BYTES/UNKNOWN_STREAM/XML_PARTS는 손대지 않았다
 - [ ] 요청받은 섹션 밖의 텍스트는 원문 그대로다
 - [ ] 색을 바꾼 레코드는 전부 내가 실제로 편집·추가한 것이며 값은 정확히 `NNN`이다
 - [ ] `TEXT:`/`]:` 뒤 본문 외에는 입력과 동일하다
@@ -117,11 +119,12 @@
 | `PARAGRAPH[id=…,level=,para_shape=,char_shape=,lineseg=]` | 본문 문단 헤더 | ❌ (edit-color 시 char_shape 예외) |
 | `TEXT: …` / `TEXT[…]: …` | **본문 텍스트** | ✅ `:` 뒤 내용만 |
 | `TABLE[…] / CELL[…] / END TABLE[…]` | 표 구조. `inline=1` 은 바로 앞 문단 안에 놓인 표 | ❌ |
-| `FIGURE[…] / CAPTION[…] / EQUATION[…]` | 그림·캡션·수식 | ❌ |
+| `FIGURE[…] / CAPTION[…] / EQUATION[…]` | 그림·캡션·수식. `CAPTION` 아래 `TEXT[…]:` 는 본문처럼 편집한다. 캡션 번호는 자동으로 매겨지므로 글에 보이지 않는다 | ❌ |
+| `ctrls=위치:키\|…`, `xml=키` | 계산식·자동 번호·그림 틀처럼 레코드로 풀지 않은 원본 XML 을 가리킨다. 내용은 첨부의 `XML_PARTS` 에 있다 | ❌ |
 | `SCRIPT: …` | 수식 원본(한글 수식 스크립트) | 수식을 고칠 때만 ✅ |
 | `LATEX: …` | 수식 참고 표기. 복원 때 무시된다 | ❌ |
 | `TEXTBOX[…] / TEXTBOX_BODY[…] / END TEXTBOX[…]` | 글상자 틀. 안쪽 `TEXT[…]:` 는 본문처럼 편집 | ❌ |
-| `ASSET/DATA/DOC_INFO/SECTION_BYTES/UNKNOWN_STREAM` | 첨부·레이아웃·바이너리 | ❌ (본문 AI 에겐 주지 않음) |
+| `ASSET/DATA/DOC_INFO/SECTION_BYTES/UNKNOWN_STREAM/XML_PARTS` | 첨부·레이아웃·바이너리 | ❌ (본문 AI 에겐 주지 않음) |
 
 ## 참고: edit-color 는 도구 지원이 필요
 
