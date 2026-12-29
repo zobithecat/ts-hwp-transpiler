@@ -20,6 +20,8 @@ pub struct Check {
     pub replaced: usize,
     pub inserted: usize,
     pub deleted: usize,
+    pub rows_inserted: usize,
+    pub rows_deleted: usize,
     pub problems: Vec<Problem>,
     /// Differences the file would have without any edits, too: what the
     /// conversion does to this document. They don't count against `ok`.
@@ -49,7 +51,8 @@ impl Session {
         let mut conversion = Vec::new();
         if !problems.is_empty() {
             let mut before = self.write(&self.original)?.2;
-            problems.retain(|p| match before.iter().position(|b| b == p) {
+            let same = |a: &Problem, b: &Problem| a.kind == b.kind && placeless(&a.record) == placeless(&b.record);
+            problems.retain(|p| match before.iter().position(|b| same(b, p)) {
                 Some(i) => {
                     conversion.push(before.swap_remove(i));
                     false
@@ -69,6 +72,8 @@ impl Session {
                 replaced: count("replace"),
                 inserted: count("insert"),
                 deleted: count("delete"),
+                rows_inserted: count("insert_row"),
+                rows_deleted: count("delete_row"),
                 problems,
                 conversion,
             },
@@ -127,6 +132,15 @@ impl Session {
         }
         out
     }
+}
+
+/// A record without what it says about rows: edits change that.
+fn placeless(record: &str) -> String {
+    let Some((name, rest)) = record.split_once('[').filter(|x| matches!(x.0, "TABLE" | "CELL")) else {
+        return record.to_string();
+    };
+    let kept = |a: &&str| !["row=", "rows=", "rowspan="].iter().any(|k| a.starts_with(k));
+    format!("{name}[{}", rest.split(',').filter(kept).collect::<Vec<_>>().join(","))
 }
 
 /// A document's records without what only says where they are.

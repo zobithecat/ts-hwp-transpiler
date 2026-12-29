@@ -44,6 +44,16 @@ pub(super) fn plain(text: &str) -> String {
     text.replace('\n', "⏎")
 }
 
+/// `r2c1`: what a cell is called in its table. That is where it was when
+/// the document was opened, or `n1c1` in the first new row.
+pub(super) fn cell_label(line: &str, table: &str) -> String {
+    let path = attr(line, "id").map_or("", |v| v.strip_prefix("cell-").unwrap_or(v));
+    match path.strip_prefix(table).and_then(|r| r.strip_prefix('-')) {
+        Some(label) if !label.is_empty() => label.to_string(),
+        _ => format!("r{}c{}", attr(line, "row").unwrap_or("0"), attr(line, "col").unwrap_or("0")),
+    }
+}
+
 /// Text with its objects by name.
 pub(super) fn shown(text: &str, kinds: &[&str]) -> String {
     let mut kinds = kinds.iter();
@@ -164,7 +174,8 @@ impl Units {
             }
             let (_, ids, texts) = row.get_or_insert((at("row"), Vec::new(), Vec::new()));
             ids.push(path.to_string());
-            let mut label = format!("r{}c{}", at("row"), at("col"));
+            ids.extend(path.rsplit_once('c').map(|(row, _)| row.to_string()));
+            let mut label = cell_label(cell.line, id);
             if (at("rowspan"), at("colspan")) != ("1", "1") {
                 label.push_str(&format!("({}×{})", at("rowspan"), at("colspan")));
             }

@@ -15,7 +15,10 @@
 mod apply;
 mod change;
 mod check;
+mod rows;
 mod view;
+
+use std::collections::HashSet;
 
 use hwp_transpiler_core::ir::{IrDocument, IrError};
 use serde::Serialize;
@@ -47,6 +50,11 @@ pub struct Session {
     /// Paragraphs inserted so far, for their ids.
     inserted: u32,
     deleted: Vec<Change>,
+    looks: rows::Looks,
+    /// Table rows inserted so far, for their ids.
+    new_rows: u32,
+    /// Merged cells that no longer start in the row their id names.
+    moved: HashSet<String>,
 }
 
 /// The lines of the export's body, those with text taken apart.
@@ -95,7 +103,7 @@ struct Equation {
 /// One difference between the document as opened and as it is now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
-    /// `replace`, `insert` or `delete`.
+    /// `replace`, `insert`, `delete`, `insert_row` or `delete_row`.
     pub kind: &'static str,
     pub id: String,
     pub before: String,
@@ -147,6 +155,9 @@ impl Session {
             fonts: shapes.iter().map(|s| (s.base_size, s.bold())).collect(),
             inserted: 0,
             deleted: Vec::new(),
+            looks: rows::Looks::of(doc),
+            new_rows: 0,
+            moved: HashSet::new(),
         })
     }
 
@@ -176,8 +187,24 @@ impl Session {
 
     /// What the edits so far come to, in document order; deletions last.
     pub fn changes(&self) -> Vec<Change> {
-        let mut out = Vec::new();
+        let mut out: Vec<Change> = Vec::new();
+        // The cell of a new row the last paragraph was in.
+        let mut cell = "";
         for n in &self.nodes {
+            if let Node::Para(p) = n {
+                if let Some(row) = rows::new_row(&p.within) {
+                    let text = view::plain(&p.text);
+                    match out.iter_mut().find(|c| c.kind == "insert_row" && c.id == row) {
+                        Some(c) => c.after.push_str(&format!("{}{text}", if cell == p.within { "⏎" } else { " | " })),
+                        None => {
+                            let (id, before) = (row.to_string(), String::new());
+                            out.push(Change { kind: "insert_row", id, before, after: text });
+                        }
+                    }
+                    cell = &p.within;
+                    continue;
+                }
+            }
             let (kind, id, before, after) = match n {
                 Node::Para(p) if p.new => ("insert", &p.id, "", &p.text),
                 Node::Para(p) => match &p.was {
@@ -292,7 +319,7 @@ fn parse(body: &str) -> Vec<Node> {
     let lines: Vec<&str> = body.split('\n').collect();
     let mut nodes = Vec::with_capacity(lines.len());
     let mut within = vec![String::new()];
-    let mut ids = std::collections::HashSet::new();
+    let mut ids = HashSet::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
