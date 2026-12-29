@@ -362,7 +362,7 @@ fn json_escape(s: &str) -> String {
 // Options and results are JSON: the caller is a tool server that passes
 // them on as text.
 
-/// Open a `.hwp` or `.hwpx` for editing. Changed words are shown in
+/// Open a `.hwp` or `.hwpx` for editing. Changed words can be saved in
 /// `color` (`#RRGGBB`) unless it is empty.
 #[wasm_bindgen(js_name = openEdit)]
 pub fn open_edit(bytes: &[u8], color: &str) -> Result<u32, JsValue> {
@@ -439,7 +439,8 @@ pub fn edit_assets(handle: u32) -> Result<String, JsValue> {
     with_edit(handle, |s| Ok(s.assets().to_string()))
 }
 
-/// The finished file, and what was found on opening it again.
+/// The finished file, and what was found on opening it again. Changed
+/// words are in the edit colour if `marked`.
 #[wasm_bindgen]
 pub struct SavedFile {
     bytes: Vec<u8>,
@@ -461,9 +462,9 @@ impl SavedFile {
 }
 
 #[wasm_bindgen(js_name = editSave)]
-pub fn edit_save(handle: u32) -> Result<SavedFile, JsValue> {
+pub fn edit_save(handle: u32, marked: bool) -> Result<SavedFile, JsValue> {
     with_edit(handle, |s| {
-        let saved = s.save().map_err(js_err)?;
+        let saved = s.save(marked).map_err(js_err)?;
         Ok(SavedFile { check: to_json(&saved.check)?, bytes: saved.bytes })
     })
 }

@@ -152,7 +152,11 @@ impl Session {
 
     /// The export's body with the edits in it.
     pub fn markdown(&self) -> String {
-        let mark = self.mark.as_ref().map(|m| m.0);
+        self.body(self.mark.as_ref().map(|m| m.0))
+    }
+
+    /// The same, with what changed in the shape `mark`.
+    fn body(&self, mark: Option<u32>) -> String {
         let lines: Vec<String> = self
             .nodes
             .iter()
