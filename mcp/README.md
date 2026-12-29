@@ -1,0 +1,64 @@
+# hwpx-edit-mcp
+
+Claude 같은 AI가 한글 문서(`.hwp`, `.hwpx`)를 **서식, 표, 그림을 그대로 둔 채** 읽고 고치게 해 주는 MCP 서버입니다. 문서는 이 컴퓨터 안에서만 처리합니다. 다만 AI가 읽은 글은 쓰고 있는 AI 서비스로 전달됩니다.
+
+## 설치
+
+아직 npm에 올리지 않아서 직접 빌드해야 합니다. Node 20 이상, Rust, [wasm-pack](https://github.com/wasm-bindgen/wasm-pack)이 필요합니다.
+
+```sh
+cd mcp
+npm install
+npm run build
+```
+
+Claude Code에 연결하기 (`mcp` 폴더에서):
+
+```sh
+claude mcp add --scope user hwpx-edit -- node "$PWD/dist/index.js"
+```
+
+Claude Desktop은 설정 파일(`claude_desktop_config.json`)에 적습니다.
+
+```json
+{
+  "mcpServers": {
+    "hwpx-edit": { "command": "node", "args": ["/전체/경로/ts-hwp-transpiler/mcp/dist/index.js"] }
+  }
+}
+```
+
+그다음 이렇게 말하면 됩니다.
+
+> 계획서.hwpx에서 2차년도 활동비를 1,000만 원 늘리고 관련 숫자를 다 맞춰줘. 검토용이랑 색 없는 최종본 둘 다 저장해줘.
+
+## 도구
+
+| 도구 | 하는 일 |
+|---|---|
+| `open_document` | 문서를 열고 번호와 목차를 보여 줌 |
+| `outline_document` | 제목, 표, 그림만 보여 줌 |
+| `read_document` | 본문을 문단 번호와 함께 보여 줌. 쪽이나 번호로 나누어 읽을 수 있음 |
+| `search_document` | 글이 있는 문단과 표 칸을 찾음 |
+| `edit_document` | 번호로 글을 바꾸고, 문단을 넣고 지움 |
+| `list_changes` | 바뀐 문단을 전과 후로 보여 줌 |
+| `save_document` | HWPX로 저장. 바뀐 글의 색 표시를 켜고 끌 수 있음 |
+| `close_document` | 문서를 닫음 |
+
+## 안전장치
+
+- 편집할 때 지금 글을 함께 적어야 합니다. 문서의 글과 다르면 고치지 않고 이유를 알려 줍니다.
+- 저장할 때 만든 파일을 다시 열어 편집한 내용과 나머지가 맞는지 검사합니다. 틀리면 저장하지 않습니다.
+- 원본 옆에 `이름_수정.hwpx`로 저장합니다. 이미 있는 파일은 `overwrite`를 켜야만 덮어씁니다.
+- 문서를 연 뒤 한글 등에서 원본이 바뀌었으면 덮어쓰지 않습니다.
+
+## 아직 안 되는 것
+
+- 표의 행과 열을 넣거나 빼기, 칸 배경색, 글자 모양, 그림 바꾸기
+- 합계 자동 계산 (AI가 관련된 칸을 찾아 함께 고쳐야 합니다)
+- `.hwp`로 저장 (`.hwp`를 열어도 `.hwpx`로 저장합니다)
+- 저장하지 않은 편집은 서버가 꺼지면 사라집니다
+
+## 개발
+
+`src/server.ts`에 도구, `src/documents.ts`에 파일 다루기, `src/engine.ts`에 WASM 엔진(`crates/codec/src/edit`) 연결이 있습니다. 테스트는 `npm test`로 돌립니다.
