@@ -1632,14 +1632,12 @@ fn make_paragraph(
 /// `(level, body)` pair after any prefix removal.
 fn resolve_heading(explicit: Option<u8>, text: &str) -> (u8, String) {
     if let Some(level) = explicit {
-        if level > 0 {
-            return (level, text.to_string());
-        }
+        return (level, text.to_string());
     }
     if let Some((level, rest)) = strip_atx_heading_prefix(text) {
         return (level, rest.to_string());
     }
-    (explicit.unwrap_or(0), text.to_string())
+    (0, text.to_string())
 }
 
 /// `"## Foo"` → `Some((2, "Foo"))`. Returns `None` when the line
@@ -1691,7 +1689,7 @@ fn strip_text_prefix(line: &str) -> Option<&str> {
 /// Inverse of `export::markdown_llm::escape_text` — restore `\n`
 /// (Shift+Enter line breaks, `<hp:lineBreak/>`), `\t`, and literal
 /// backslashes in TEXT record bodies.
-fn unescape_text(s: &str) -> String {
+pub(crate) fn unescape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {

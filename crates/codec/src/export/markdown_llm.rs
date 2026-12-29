@@ -342,7 +342,7 @@ fn bump_item_count(xml: &str, container: &str) -> String {
 /// unescaped it would split the record across two md lines and the
 /// importer would drop everything after the break. Inverse lives in
 /// `import::markdown_llm::unescape_text`.
-fn escape_text(s: &str) -> String {
+pub(crate) fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -534,6 +534,8 @@ fn emit_paragraph(
         // whole document upward on re-layout.
         let mut header = match super::markdown::heading_level(doc, para) {
             Some(n) => format!("PARAGRAPH[id=par-{path},level={n}"),
+            // Read back without a level, `# ` would make it a heading.
+            None if text.starts_with('#') => format!("PARAGRAPH[id=par-{path},level=0"),
             None => format!("PARAGRAPH[id=par-{path}"),
         };
         // Stamp `para_shape` and (first-run) `char_shape` so the

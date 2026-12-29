@@ -9,6 +9,7 @@
 //! round-trip invariant must stay green.
 
 pub mod asset_pipeline;
+pub mod edit;
 mod edit_color;
 pub mod export;
 pub mod hwp;

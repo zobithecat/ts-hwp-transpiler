@@ -128,7 +128,7 @@ impl Copies {
 }
 
 /// The shape id and colour of the `edit-color` line.
-fn marker(src: &str) -> Option<(u32, String)> {
+pub(crate) fn marker(src: &str) -> Option<(u32, String)> {
     let line = src
         .lines()
         .take_while(|l| !l.starts_with("SECTION["))
@@ -173,7 +173,10 @@ pub(crate) fn resolve<'a>(src: &'a str, shapes: &Shapes) -> (Cow<'a, str>, Optio
     let mut copies = Copies { mark, hex, of: Vec::new() };
     let mut out: Vec<Cow<str>> = lines.iter().map(|l| Cow::Borrowed(*l)).collect();
     for (i, (at, r, had, _)) in records.iter().enumerate() {
-        let in_runs = || r.runs.is_some_and(|v| v.split('|').any(|x| x.ends_with(&format!(":{mark}"))));
+        let in_runs = || {
+            let marks = |run: &str| run.split([':', '/']).nth(1) == Some(marked.as_str());
+            r.runs.is_some_and(|v| v.split('|').any(marks))
+        };
         if r.char_shape != marked && !in_runs() {
             continue;
         }
@@ -193,6 +196,11 @@ pub(crate) fn resolve<'a>(src: &'a str, shapes: &Shapes) -> (Cow<'a, str>, Optio
                 .split('|')
                 .map(|run| {
                     let Some((start, id)) = run.split_once(':') else { return run.to_string() };
+                    // `mark/shape` says itself what it is a copy of.
+                    if let Some((_, base)) = id.split_once('/').filter(|(m, _)| *m == marked) {
+                        let Ok(base) = base.parse() else { return run.to_string() };
+                        return format!("{start}:{}", copies.id(base));
+                    }
                     let Ok(id) = id.trim().parse::<u32>() else { return run.to_string() };
                     if id != mark {
                         last = id;
@@ -257,6 +265,10 @@ mod tests {
         let (out, of) = after("PARAGRAPH[id=par-a,para_shape=1,char_shape=9,runs=0:2|1:5|1:2,ctrls=0:12|1:34:5]\nTEXT: 가나\n", "");
         assert_eq!(out, "PARAGRAPH[id=par-a,para_shape=1,char_shape=10,runs=0:10|1:11|1:10,ctrls=0:12|1:34:11]\nTEXT: 가나\n");
         assert_eq!(of, [2, 5]);
+        // Runs that name their shape.
+        let (out, of) = after("TEXT[par-a,para_shape=1,char_shape=3,runs=0:9/3|2:3|4:9/5]: 가나다라마\n", "");
+        assert_eq!(out, "TEXT[par-a,para_shape=1,char_shape=3,runs=0:10|2:3|4:11]: 가나다라마\n");
+        assert_eq!(of, [3, 5]);
         // Only one run marked.
         let (out, of) = after("TEXT[par-a,para_shape=1,char_shape=3,runs=0:3|2:9|4:5]: 가나다라마\n", "");
         assert_eq!(out, "TEXT[par-a,para_shape=1,char_shape=3,runs=0:3|2:10|4:5]: 가나다라마\n");
