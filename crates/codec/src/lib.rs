@@ -14,5 +14,6 @@ pub mod hwp;
 pub mod hwpx;
 pub mod import;
 mod inline_objects;
+mod line_layout;
 pub mod lineseg_codec;
 mod xml_parts;

@@ -28,6 +28,7 @@
 use std::io::BufRead;
 
 use hwp_transpiler_core::ir::{
+    LineSegment,
     body::ObjectLayout, CharShapeRun, Control, ControlKind, EquationControl, InlineXml, IrError, Paragraph,
     PictureControl, Section, SectionProperties, TableCell, TableControl, TextBoxControl,
 };
@@ -69,7 +70,16 @@ pub fn extract_sec_pr_fragment(xml: &[u8]) -> Option<String> {
     Some(after[..end].to_string())
 }
 
+/// Without the lines: they are only good for the paragraphs as they
+/// are here, and the writer trusts what it finds.
 pub fn parse_section_xml(xml: &[u8]) -> Result<Section, IrError> {
+    let mut section = parse_section_with_lines(xml)?;
+    crate::inline_objects::walk_mut(&mut section.paragraphs, &mut |p| p.line_segments.clear());
+    Ok(section)
+}
+
+/// With `line_segments` filled from `<hp:linesegarray>`.
+pub(crate) fn parse_section_with_lines(xml: &[u8]) -> Result<Section, IrError> {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
 
@@ -145,6 +155,7 @@ fn parse_paragraph<R: BufRead>(
                     let char_pr_id = u32_attr(&e, "charPrIDRef");
                     parse_run(reader, &mut para, section_props, char_pr_id)?;
                 }
+                "linesegarray" => para.line_segments = parse_lines(reader)?,
                 "secPr" => {
                     let props = parse_sec_pr(reader)?;
                     if section_props.page_width_hwpu == 0 {
@@ -177,6 +188,36 @@ fn parse_paragraph<R: BufRead>(
     }
 
     Ok(para)
+}
+
+fn parse_lines<R: BufRead>(reader: &mut Reader<R>) -> Result<Vec<LineSegment>, IrError> {
+    let mut lines = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf).map_err(|e| xml_err("linesegarray", e))? {
+            Event::End(e) if local_name_bytes(e.name().as_ref()) == "linesegarray" => break,
+            Event::Start(e) | Event::Empty(e) if local_name(&e) == "lineseg" => {
+                let num = |name: &str| {
+                    string_attr(&e, name).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0)
+                };
+                lines.push(LineSegment {
+                    text_start: num("textpos") as u32,
+                    vertical_position_hwpu: num("vertpos") as i32,
+                    line_height_hwpu: num("vertsize") as i32,
+                    text_height_hwpu: num("textheight") as i32,
+                    baseline_distance_hwpu: num("baseline") as i32,
+                    line_spacing_hwpu: num("spacing") as i32,
+                    start_x_hwpu: num("horzpos") as i32,
+                    width_hwpu: num("horzsize") as i32,
+                    tag: num("flags") as u32,
+                });
+            }
+            Event::Eof => return Err(IrError::Invalid("unexpected EOF inside <hp:linesegarray>".into())),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(lines)
 }
 
 /// Consume a `<hp:run>` body. Each nested `<hp:t>` appends its text

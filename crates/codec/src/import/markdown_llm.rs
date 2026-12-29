@@ -118,6 +118,9 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
     let mut pending_doc_info = false;
     // `XML_PARTS` and the fragments its `DATA:` line held.
     let mut pending_xml_parts = false;
+    // The section a `LINE_LAYOUT` record is for, and all of them.
+    let mut pending_lines: Option<usize> = None;
+    let mut line_layouts: Vec<(usize, crate::line_layout::Lines)> = Vec::new();
     let mut xml_parts = crate::xml_parts::Parts::new();
     // `style=` indexes the source's style table; it says nothing about
     // the synthesised one a text-only import gets.
@@ -148,6 +151,13 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
         }
 
         if in_assets {
+            if trimmed.starts_with("LINE_LAYOUT[") {
+                pending_lines = parse_attrs(trimmed)
+                    .0
+                    .get("id")
+                    .and_then(|s| s.strip_prefix("section-")?.parse().ok());
+                continue;
+            }
             if trimmed.starts_with("XML_PARTS[") {
                 pending_xml_parts = true;
                 pending_asset = None;
@@ -203,7 +213,13 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 continue;
             }
             if let Some(uri) = trimmed.strip_prefix("DATA: ") {
-                if std::mem::take(&mut pending_xml_parts) {
+                if let Some(idx) = pending_lines.take() {
+                    if let Some(text) = decode_octet_stream_data_uri(uri.trim())
+                        .and_then(|b| String::from_utf8(b).ok())
+                    {
+                        line_layouts.push((idx, crate::line_layout::decode(&text)));
+                    }
+                } else if std::mem::take(&mut pending_xml_parts) {
                     if let Some(bytes) = decode_octet_stream_data_uri(uri.trim()) {
                         xml_parts = serde_json::from_slice(&bytes).unwrap_or_default();
                     }
@@ -641,6 +657,18 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
     for section in &mut doc.sections {
         crate::xml_parts::resolve(&mut section.paragraphs, &xml_parts);
     }
+    for (idx, lines) in &line_layouts {
+        if let Some(section) = doc.sections.get_mut(*idx) {
+            crate::line_layout::restore(&mut section.paragraphs, lines);
+        }
+    }
+
+    if let Some(bytes) = doc.unknown_streams.get_mut("Contents/header.xml") {
+        let repair = crate::export::markdown_llm::repair_edit_color_header;
+        if let Some(xml) = std::str::from_utf8(bytes).ok().and_then(repair) {
+            *bytes = xml.into_bytes();
+        }
+    }
 
     // Reparse the verbatim-restored Contents/header.xml so doc_info
     // carries the full font/border/charShape/paraShape/style tables
@@ -692,6 +720,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                 .collect()
         };
         if text(&frozen.paragraphs) != text(&section.paragraphs) {
+            let lines = crate::line_layout::collect(section);
             section.stream_bytes = None;
             // Salvage the original page geometry before discarding
             // the frozen bytes — the rebuilt section must keep the
@@ -721,14 +750,9 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             // Rescues md files exported before those records existed;
             // a no-op for current exports, which carry them inline.
             align_paragraphs(&frozen.paragraphs, &mut section.paragraphs);
-            // Line-layout cache goes with it. `vertpos` is cumulative
-            // within its list (body flow / table cell), so any edit
-            // that changes line count invalidates every following
-            // paragraph's segments too — wipe the whole section and
-            // let Hancom re-run layout (it does so for paragraphs
-            // without a `<hp:linesegarray>`; the writer omits the
-            // element when segments are empty).
-            wipe_line_segments(&mut section.paragraphs);
+            // Edited paragraphs go without lines, so Hancom lays them
+            // out and moves what follows; the rest keep theirs.
+            crate::line_layout::restore(&mut section.paragraphs, &lines);
         }
     }
 
@@ -1003,12 +1027,6 @@ fn align_tables(f: &Paragraph, t: &mut Paragraph) {
             }
         }
     }
-}
-
-/// Clear captured line segments, nested ones included, so the writer
-/// omits `<hp:linesegarray>` and the viewer re-lays-out.
-fn wipe_line_segments(paragraphs: &mut [Paragraph]) {
-    crate::inline_objects::walk_mut(paragraphs, &mut |p| p.line_segments.clear());
 }
 
 /// Concatenated paragraph text (tables included, depth-first, and with

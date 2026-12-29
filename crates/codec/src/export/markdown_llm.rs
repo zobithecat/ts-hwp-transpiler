@@ -98,13 +98,11 @@ fn line(out: &mut String, s: &str) {
 /// routes here automatically when the option is present.
 pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
     let llm = opts.llm.clone().unwrap_or_default();
-    // Editable exports (`skip_section_bytes`) drop the `lineseg=`
-    // carry: `vertpos` is cumulative within its list, so after any
-    // edit the captured layout is stale for everything that follows.
-    // Omitting it makes the writer skip `<hp:linesegarray>` and
-    // Hancom re-runs line layout — correct-by-construction, and the
-    // LLM context stays slimmer. Archive exports keep the carry for
-    // pixel-fidelity replay of HWP5-sourced layout.
+    // Editable exports (`skip_section_bytes`) have the lines in the
+    // assets block instead (`line_layout`): they are no good for a
+    // paragraph that was edited, and the LLM context stays slimmer.
+    // Archive exports keep the carry for pixel-fidelity replay of
+    // HWP5-sourced layout.
     let carry = Carry { lineseg: !opts.skip_section_bytes };
     let mut out = String::new();
     out.push_str(super::markdown::FORMAT_HEADER_LLM);
@@ -266,7 +264,8 @@ fn parse_hex_color(hex: &str) -> u32 {
 /// Returns `None` (leaving the header untouched) if the structure isn't
 /// found — the DOC_INFO path then still carries the shape.
 fn splice_edit_color_charpr(xml: &str, id: u32, hex: &str) -> Option<String> {
-    let cp_start = xml.find("<hh:charPr")?;
+    // With the space, or it is `<hh:charProperties>` that is found.
+    let cp_start = xml.find("<hh:charPr ")?;
     let after = &xml[cp_start..];
     // Element extent: self-closing `.../>` vs `</hh:charPr>`.
     let gt = after.find('>')?;
@@ -285,6 +284,19 @@ fn splice_edit_color_charpr(xml: &str, id: u32, hex: &str) -> Option<String> {
     out.push_str(&cloned);
     out.push_str(&xml[close..]);
     Some(bump_item_count(&out, "charProperties"))
+}
+
+/// Exports up to 2026-12-28 copied the `<hh:charProperties …>` tag along
+/// with the shape, and Hangul shows such a header as one blank page.
+pub(crate) fn repair_edit_color_header(xml: &str) -> Option<String> {
+    const OPEN: &str = "<hh:charProperties";
+    let list = xml.find(OPEN)?;
+    let again = list + 1 + xml[list + 1..].find(OPEN)?;
+    if again > xml.find("</hh:charProperties>")? {
+        return None;
+    }
+    let end = again + xml[again..].find('>')? + 1;
+    Some(format!("{}{}", &xml[..again], &xml[end..]))
 }
 
 /// Replace the first `name="…"` value in a single tag string. Assumes
@@ -431,6 +443,19 @@ fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>, String) {
 struct Carry {
     /// `lineseg=`
     lineseg: bool,
+}
+
+/// Everything a paragraph's record says about it, objects aside. The
+/// same for the source's paragraph and the one read back from Markdown.
+pub(crate) fn paragraph_signature(para: &Paragraph) -> String {
+    let (text, runs, mut ctrls) = llm_text(para);
+    if text.is_empty() {
+        // Offsets among objects, which the record doesn't list.
+        ctrls = para.inline_xml.iter().map(|x| crate::xml_parts::key(&x.xml)).collect();
+    }
+    let shape = para.char_shape_runs.first().map_or(0, |r| r.char_shape_id);
+    let extras = extras_attr(para, &ctrls);
+    format!("{}:{shape}{}{extras}:{text}", para.header.para_shape_id, runs_attr(&runs))
 }
 
 /// What a paragraph's record says beyond its shape ids: style, forced
