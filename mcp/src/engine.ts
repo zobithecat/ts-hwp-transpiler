@@ -32,12 +32,12 @@ export interface Found {
 }
 
 export interface Report {
-  applied: { index: number; id: string; text: string }[];
+  applied: { index: number; id: string; text: string; note?: string }[];
   skipped: { index: number; id: string; reason: string; current?: string }[];
 }
 
 export interface Change {
-  kind: "replace" | "insert" | "delete";
+  kind: "replace" | "insert" | "delete" | "insert_row" | "delete_row";
   id: string;
   before: string;
   after: string;
@@ -53,6 +53,8 @@ export interface Check {
   replaced: number;
   inserted: number;
   deleted: number;
+  rows_inserted: number;
+  rows_deleted: number;
   problems: Problem[];
   conversion: Problem[];
 }
