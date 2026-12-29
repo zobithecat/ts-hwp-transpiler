@@ -10,6 +10,8 @@
 //!   renderPage(handle, pageIdx)       → RenderCommandList
 //!   disposeDoc(handle)                → releases the doc from the
 //!                                        wasm-side registry
+//!   openEdit(bytes, color)            → u32 editing-session handle; see
+//!                                        `editRead` … `editSave`
 //!   tokenizeFormula(script)           → token[]
 //!   version()                         → string
 //!
@@ -26,6 +28,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use hwp_transpiler_codec::edit::{ReadOptions, Session};
 use hwp_transpiler_codec::export::markdown::{self, LlmOptions, MdOptions};
 use hwp_transpiler_codec::export::markdown_llm;
 use hwp_transpiler_codec::hwp::HwpReader;
@@ -40,16 +43,21 @@ use wasm_bindgen::prelude::*;
 
 thread_local! {
     static DOCS: RefCell<HashMap<u32, IrDocument>> = RefCell::new(HashMap::new());
+    static EDITS: RefCell<HashMap<u32, Session>> = RefCell::new(HashMap::new());
     static NEXT_ID: RefCell<u32> = const { RefCell::new(1) };
 }
 
-fn insert_doc(doc: IrDocument) -> u32 {
-    let id = NEXT_ID.with(|n| {
+fn next_id() -> u32 {
+    NEXT_ID.with(|n| {
         let mut n = n.borrow_mut();
         let id = *n;
         *n = n.wrapping_add(1).max(1);
         id
-    });
+    })
+}
+
+fn insert_doc(doc: IrDocument) -> u32 {
+    let id = next_id();
     DOCS.with(|d| {
         d.borrow_mut().insert(id, doc);
     });
@@ -83,12 +91,15 @@ pub fn version() -> String {
 /// themselves. Returns a handle into the wasm-side document registry.
 #[wasm_bindgen(js_name = loadHwp)]
 pub fn load_hwp(bytes: &[u8]) -> Result<u32, JsValue> {
-    let doc = if bytes.starts_with(b"PK\x03\x04") {
-        HwpxReader.read(bytes).map_err(js_err)?
+    Ok(insert_doc(read_either(bytes)?))
+}
+
+fn read_either(bytes: &[u8]) -> Result<IrDocument, JsValue> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        HwpxReader.read(bytes).map_err(js_err)
     } else {
-        HwpReader.read(bytes).map_err(js_err)?
-    };
-    Ok(insert_doc(doc))
+        HwpReader.read(bytes).map_err(js_err)
+    }
 }
 
 /// Explicit HWPX-only entrypoint for callers that want to reject
@@ -344,6 +355,122 @@ pub fn inspect_ir(handle: u32) -> Result<String, JsValue> {
 
 fn json_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+// ── Editing by paragraph id (`codec::edit`) ─────────────────────────
+//
+// Options and results are JSON: the caller is a tool server that passes
+// them on as text.
+
+/// Open a `.hwp` or `.hwpx` for editing. Changed words are shown in
+/// `color` (`#RRGGBB`) unless it is empty.
+#[wasm_bindgen(js_name = openEdit)]
+pub fn open_edit(bytes: &[u8], color: &str) -> Result<u32, JsValue> {
+    let session = Session::open(&read_either(bytes)?, Some(color)).map_err(js_err)?;
+    Ok(insert_edit(session))
+}
+
+/// Open a structured Markdown export and its `.assets.md`.
+#[wasm_bindgen(js_name = openEditMarkdown)]
+pub fn open_edit_markdown(body: &str, assets: &str) -> Result<u32, JsValue> {
+    Ok(insert_edit(Session::from_markdown(body, assets).map_err(js_err)?))
+}
+
+fn insert_edit(session: Session) -> u32 {
+    let id = next_id();
+    EDITS.with(|e| e.borrow_mut().insert(id, session));
+    id
+}
+
+fn with_edit<T>(handle: u32, f: impl FnOnce(&mut Session) -> Result<T, JsValue>) -> Result<T, JsValue> {
+    EDITS.with(|e| {
+        let mut e = e.borrow_mut();
+        f(e.get_mut(&handle).ok_or_else(|| JsValue::from_str("invalid edit handle"))?)
+    })
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<String, JsValue> {
+    serde_json::to_string(value).map_err(js_err)
+}
+
+fn read_options(json: &str) -> Result<ReadOptions, JsValue> {
+    if json.is_empty() { Ok(ReadOptions::default()) } else { serde_json::from_str(json).map_err(js_err) }
+}
+
+/// `{from?, page?, limit?}` → `{text, next?}`.
+#[wasm_bindgen(js_name = editRead)]
+pub fn edit_read(handle: u32, options: &str) -> Result<String, JsValue> {
+    let options = read_options(options)?;
+    with_edit(handle, |s| to_json(&s.read(&options).map_err(js_err)?))
+}
+
+/// Like `editRead`, but only titles, tables and pictures.
+#[wasm_bindgen(js_name = editOutline)]
+pub fn edit_outline(handle: u32, options: &str) -> Result<String, JsValue> {
+    let options = read_options(options)?;
+    with_edit(handle, |s| to_json(&s.outline(&options).map_err(js_err)?))
+}
+
+/// `[{id, page?, text}]`, at most `most` of them.
+#[wasm_bindgen(js_name = editSearch)]
+pub fn edit_search(handle: u32, what: &str, most: usize) -> Result<String, JsValue> {
+    with_edit(handle, |s| to_json(&s.search(what, most)))
+}
+
+/// A JSON array of edits → `{applied, skipped}`.
+#[wasm_bindgen(js_name = editApply)]
+pub fn edit_apply(handle: u32, edits: &str) -> Result<String, JsValue> {
+    with_edit(handle, |s| to_json(&s.apply_json(edits).map_err(js_err)?))
+}
+
+/// `[{kind, id, before, after}]` against the document as opened.
+#[wasm_bindgen(js_name = editChanges)]
+pub fn edit_changes(handle: u32) -> Result<String, JsValue> {
+    with_edit(handle, |s| to_json(&s.changes()))
+}
+
+#[wasm_bindgen(js_name = editMarkdown)]
+pub fn edit_markdown(handle: u32) -> Result<String, JsValue> {
+    with_edit(handle, |s| Ok(s.markdown()))
+}
+
+#[wasm_bindgen(js_name = editAssets)]
+pub fn edit_assets(handle: u32) -> Result<String, JsValue> {
+    with_edit(handle, |s| Ok(s.assets().to_string()))
+}
+
+/// The finished file, and what was found on opening it again.
+#[wasm_bindgen]
+pub struct SavedFile {
+    bytes: Vec<u8>,
+    check: String,
+}
+
+#[wasm_bindgen]
+impl SavedFile {
+    #[wasm_bindgen(getter)]
+    pub fn bytes(&self) -> Vec<u8> {
+        self.bytes.clone()
+    }
+
+    /// `{ok, replaced, inserted, deleted, problems, conversion}`.
+    #[wasm_bindgen(getter)]
+    pub fn check(&self) -> String {
+        self.check.clone()
+    }
+}
+
+#[wasm_bindgen(js_name = editSave)]
+pub fn edit_save(handle: u32) -> Result<SavedFile, JsValue> {
+    with_edit(handle, |s| {
+        let saved = s.save().map_err(js_err)?;
+        Ok(SavedFile { check: to_json(&saved.check)?, bytes: saved.bytes })
+    })
+}
+
+#[wasm_bindgen(js_name = closeEdit)]
+pub fn close_edit(handle: u32) {
+    EDITS.with(|e| e.borrow_mut().remove(&handle));
 }
 
 #[wasm_bindgen(js_name = tokenizeFormula)]

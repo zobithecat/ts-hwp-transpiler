@@ -127,7 +127,7 @@ pub(crate) fn restore(paragraphs: &mut [Paragraph], source: &Lines) {
 
 /// Pairs of a longest common subsequence (Myers), or only the common
 /// start and end if the lists have too little in common.
-fn matches(a: &[u64], b: &[u64]) -> Vec<(usize, usize)> {
+pub(crate) fn matches(a: &[u64], b: &[u64]) -> Vec<(usize, usize)> {
     const MOST_EDITS: usize = 3000;
     let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (ra, rb) = (&a[start..], &b[start..]);
