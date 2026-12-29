@@ -2,7 +2,7 @@
 
 use hwp_transpiler_codec::edit::{ReadOptions, Session};
 use hwp_transpiler_codec::hwpx::HwpxReader;
-use hwp_transpiler_core::ir::{IrDocument, Paragraph, Reader};
+use hwp_transpiler_core::ir::{ControlKind, IrDocument, Paragraph, Reader};
 
 const PLAN: &[u8] = include_bytes!("../../../docs/examples/plan.hwpx");
 
@@ -16,7 +16,7 @@ fn read(s: &Session) -> String {
 
 /// The paragraph of the saved file with this text.
 fn saved(s: &Session, text: &str) -> (IrDocument, Paragraph) {
-    let file = s.save().unwrap();
+    let file = s.save(true).unwrap();
     assert!(file.check.ok, "{:?}", file.check);
     let doc = HwpxReader.read(&file.bytes).unwrap();
     let p = doc.sections[0].paragraphs.iter().find(|p| p.text == text);
@@ -29,7 +29,7 @@ fn nothing_edited_nothing_changed() {
     let s = open(None);
     let again = Session::from_markdown(&s.markdown(), s.assets()).unwrap();
     assert_eq!(again.markdown(), s.markdown());
-    let file = s.save().unwrap();
+    let file = s.save(true).unwrap();
     assert!(file.check.ok && file.check.conversion.is_empty(), "{:?}", file.check);
     assert_eq!(s.changes(), []);
 }
@@ -103,6 +103,20 @@ fn only_changed_words_take_the_colour() {
     assert_eq!(looks, expected.map(|(t, b, c)| (t.to_string(), b, c)));
     // Its line breaks are out of date; the next paragraph's are not.
     assert!(p.line_segments.is_empty());
+
+    // The same edits without the colour.
+    let file = s.save(false).unwrap();
+    assert!(file.check.ok, "{:?}", file.check);
+    assert_eq!(file.check.replaced, 2);
+    let doc = HwpxReader.read(&file.bytes).unwrap();
+    let p = doc.sections[0].paragraphs.iter().find(|p| p.text == now).unwrap();
+    let looks: Vec<(u32, bool, u32)> = p
+        .char_shape_runs
+        .iter()
+        .map(|r| (r.start, &doc.doc_info.char_shapes[r.char_shape_id as usize]))
+        .map(|(at, shape)| (at, shape.bold(), shape.color))
+        .collect();
+    assert_eq!(looks, [(0, false, 0), (12, true, 0), (21, false, 0)]);
 }
 
 #[test]
@@ -173,7 +187,23 @@ fn equations_and_blank_cells_can_be_filled_in() {
     let mut s = open(None);
     let r = s.apply_json(r#"[{"op":"replace","id":"eqn-s0-p8-c0","old":"tau A I","new":"{tau A I} over 2"},{"op":"replace","id":"s0-p14-c0-r2c1","old":"","new":"●"}]"#).unwrap();
     assert_eq!(r.applied.len(), 2, "{r:?}");
-    assert!(s.save().unwrap().check.ok);
+    assert!(s.save(true).unwrap().check.ok);
     assert!(s.markdown().contains("SCRIPT: C {dT} over {dt} = Q _{h} + {tau A I} over 2 - U A"));
     assert!(read(&s).contains("r2c1: ● |"));
+}
+
+#[test]
+fn rows_after_a_nested_table_say_whose_they_are() {
+    let mut doc = HwpxReader.read(PLAN).unwrap();
+    let nested = doc.sections[0].paragraphs[1].clone();
+    let table = doc.sections[0].paragraphs[12].controls.iter_mut().find_map(|c| match &mut c.kind {
+        ControlKind::Table(t) => Some(t),
+        _ => None,
+    });
+    let cell = table.unwrap().cells.iter_mut().find(|c| (c.row, c.col) == (2, 1)).unwrap();
+    cell.paragraphs.push(nested);
+    let s = Session::open(&doc, None).unwrap();
+    let text = read(&s);
+    let (_, after) = text.split_once("(표 s0-p12-c0의 r2c1 끝)\n").unwrap_or_else(|| panic!("{text}"));
+    assert!(after.starts_with("r2c2: ±2.5 ℃"), "{after}");
 }

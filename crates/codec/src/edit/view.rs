@@ -194,7 +194,8 @@ impl Units {
             texts.push(format!("{label}: (아래)"));
             self.row(id, row.take());
             self.blocks(&cell.blocks);
-            self.add(vec![], None, format!("({label} 끝)"));
+            // The rows that follow are of this table, not of one in the cell.
+            self.add(vec![], None, format!("(표 {id}의 {label} 끝)"));
         }
         self.row(id, row);
     }

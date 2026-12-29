@@ -41,9 +41,11 @@ const SKIPPED: [&str; 9] =
     ["id", "attr", "layout", "text_width", "height", "prop", "pad", "no_adjust", "level"];
 
 impl Session {
-    /// The document as HWPX.
-    pub fn save(&self) -> Result<Saved, IrError> {
-        let (bytes, doc, mut problems) = self.write(&self.markdown())?;
+    /// The document as HWPX, with the changed words in the colour it was
+    /// opened with if they are to be `marked`.
+    pub fn save(&self, marked: bool) -> Result<Saved, IrError> {
+        let mark = self.mark.as_ref().filter(|_| marked).map(|m| m.0);
+        let (bytes, doc, mut problems) = self.write(&self.body(mark))?;
         let mut conversion = Vec::new();
         if !problems.is_empty() {
             let mut before = self.write(&self.original)?.2;
