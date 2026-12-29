@@ -126,7 +126,7 @@ cargo run --release -p hwp-transpiler-codec --bin md-to-hwpx -- plan.md plan-new
 
 ### MCP 서버로 연결하기
 
-Claude Code나 Claude Desktop에 [MCP 서버](mcp/README.md)를 연결하면, Markdown을 거치지 않고 말로 시켜서 한글 문서를 바로 고칠 수 있습니다. AI는 문단 번호와 글만 보고, 서식은 엔진이 지킵니다. 바뀐 낱말에만 색을 입히고, 저장한 파일을 다시 열어 검사합니다.
+Claude Code나 Claude Desktop에 [MCP 서버](mcp/README.md)를 연결하면, Markdown을 거치지 않고 말로 시켜서 한글 문서를 바로 고칠 수 있습니다. AI는 문단 번호와 글만 보고, 서식은 엔진이 지킵니다. 바뀐 낱말에만 색을 입히고, 저장한 파일을 다시 열어 검사합니다. 함께 쓰는 [`hwpx-edit` 스킬](.claude/skills/hwpx-edit/SKILL.md)은 합계처럼 함께 바뀌어야 할 곳을 찾고, 문서에 없는 내용은 지어내지 않고 되묻게 합니다.
 
 ### 웹 앱을 로컬에서 띄우기
 
