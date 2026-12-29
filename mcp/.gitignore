@@ -2,3 +2,4 @@ node_modules/
 dist/
 wasm/
 *.tgz
+hwpx-edit-skill.zip

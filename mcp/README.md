@@ -38,6 +38,17 @@ Claude Desktop은 설정 파일(`claude_desktop_config.json`)에 적습니다.
 
 > 계획서.hwpx에서 2차년도 활동비를 1,000만 원 늘리고 관련 숫자를 다 맞춰줘. 검토용이랑 색 없는 최종본 둘 다 저장해줘.
 
+## 서버 없이 쓰기 (시험판)
+
+내 컴퓨터의 MCP 서버를 쓸 수 없는 곳(웹이나 휴대폰의 Claude 등)에서는 엔진을 넣은 스킬을 올려 씁니다. 대화에 한글 파일을 첨부하면 Claude가 스킬에 든 명령으로 고칩니다. 그곳에서 코드를 실행할 수 있어야 합니다.
+
+```sh
+npm run build
+npm run skill        # hwpx-edit-skill.zip 을 만듭니다
+```
+
+이 방법에서는 첨부한 파일이 Claude의 작업 공간으로 올라갑니다.
+
 ## 도구
 
 | 도구 | 하는 일 |
@@ -46,8 +57,8 @@ Claude Desktop은 설정 파일(`claude_desktop_config.json`)에 적습니다.
 | `outline_document` | 제목, 표, 그림만 보여 줌 |
 | `read_document` | 본문을 문단 번호와 함께 보여 줌. 쪽이나 번호로 나누어 읽을 수 있음 |
 | `search_document` | 글이 있는 문단과 표 칸을 찾음 |
-| `edit_document` | 번호로 글을 바꾸고, 문단과 표의 행을 넣고 지움 |
-| `list_changes` | 바뀐 문단과 행을 전과 후로 보여 줌 |
+| `edit_document` | 번호로 글을 바꾸고, 문단과 표의 행을 넣고 지우고, 글자 색을 바꿈 |
+| `list_changes` | 바뀐 문단과 행을 전과 후로, 색을 바꾼 글을 색과 함께 보여 줌 |
 | `save_document` | HWPX로 저장. 바뀐 글의 색 표시를 켜고 끌 수 있음 |
 | `close_document` | 문서를 닫음 |
 
@@ -60,7 +71,7 @@ Claude Desktop은 설정 파일(`claude_desktop_config.json`)에 적습니다.
 
 ## 아직 안 되는 것
 
-- 표의 열을 넣거나 빼기, 칸 배경색, 글자 모양, 그림 바꾸기
+- 표의 열을 넣거나 빼기, 칸 배경색, 색이 아닌 글자 모양(글꼴, 크기, 굵기), 그림 바꾸기
 - 합계 자동 계산 (AI가 관련된 칸을 찾아 함께 고쳐야 합니다)
 - `.hwp`로 저장 (`.hwp`를 열어도 `.hwpx`로 저장합니다)
 - 저장하지 않은 편집은 서버가 꺼지면 사라집니다
