@@ -74,7 +74,7 @@ test("reads, finds, edits and saves", async () => {
   assert.match(report, /적용 3번째 \[s0-p19\] \(지움\)/);
   assert.match(report, /제외 4번째 \[s0-p4\] .*\n  지금 글: ./);
   const changes = await call("list_changes", { doc });
-  assert.match(changes, /^바뀐 문단 3개/);
+  assert.match(changes, /^바뀐 곳 3개/);
   assert.match(changes, /넣음 \[new-1\]\n  후: - 새 항목/);
 
   const saved = await call("save_document", { doc });
@@ -88,6 +88,30 @@ test("reads, finds, edits and saves", async () => {
   assert.match(text, /60분 앞서/);
   assert.match(text, /- 새 항목/);
   assert.doesNotMatch(text, /난방 에너지/);
+});
+
+test("puts rows into tables and takes them out", async () => {
+  const doc = await open();
+  const report = await call("edit_document", {
+    doc,
+    edits: [
+      { op: "insert_row", after: "s0-p16-c0-r3", cells: ["위탁연구비", "10,000", "12,000", "22,000"] },
+      { op: "delete_row", id: "s0-p16-c0-r2", old: "연구시설" },
+      { op: "insert_row", after: "s0-p14-c0-r5" },
+      { op: "insert_row", after: "s0-p12-c0-r4", cells: ["4"] },
+    ],
+  });
+  assert.match(report, /적용 1번째 \[s0-p16-c0-n1\] n1c1: 위탁연구비 \| n1c2: 10,000/);
+  assert.match(report, /적용 2번째 \[s0-p16-c0-r2\] \(지움\)/);
+  assert.match(report, /\n  참고: .*배경/);
+  assert.match(report, /제외 4번째 .*채울 칸은 5개/);
+  const changes = await call("list_changes", { doc });
+  assert.match(changes, /행 넣음 \[s0-p16-c0-n1\]\n  후: 위탁연구비 \| 10,000/);
+  assert.match(changes, /행 지움 \[s0-p16-c0-r2\]\n  전: 연구시설·장비비 \| 62,000/);
+  const saved = await call("save_document", { doc });
+  assert.match(saved, /\n고침 0, 넣음 0, 지움 0, 표의 행 넣음 2, 행 지움 1 \(바뀐/);
+  const again = await open(path.join(dir, "계획서_수정.hwpx"));
+  assert.match(await call("read_document", { doc: again }), /r2c1: 연구활동비.*\nr3c1: 위탁연구비 \|.*\nr4c0\(1×2\): 간접비/);
 });
 
 test("reads in parts", async () => {
