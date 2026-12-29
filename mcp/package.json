@@ -1,0 +1,31 @@
+{
+  "name": "hwpx-edit-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "한글 문서(HWP, HWPX)를 서식 그대로 두고 고치는 MCP 서버",
+  "type": "module",
+  "bin": {
+    "hwpx-edit-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "wasm"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build:wasm": "wasm-pack build ../crates/wasm --target nodejs --out-dir ../../mcp/wasm && node -e \"fs.rmSync('wasm/.gitignore',{force:true})\"",
+    "build": "npm run build:wasm && tsc",
+    "test": "tsc && node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.4.0"
+  }
+}
