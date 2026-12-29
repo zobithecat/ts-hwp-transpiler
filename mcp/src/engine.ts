@@ -37,7 +37,7 @@ export interface Report {
 }
 
 export interface Change {
-  kind: "replace" | "insert" | "delete" | "insert_row" | "delete_row";
+  kind: "replace" | "insert" | "delete" | "insert_row" | "delete_row" | "color";
   id: string;
   before: string;
   after: string;
@@ -55,6 +55,7 @@ export interface Check {
   deleted: number;
   rows_inserted: number;
   rows_deleted: number;
+  colored: number;
   problems: Problem[];
   conversion: Problem[];
 }

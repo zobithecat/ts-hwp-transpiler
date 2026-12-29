@@ -127,7 +127,7 @@ export class Documents {
     }
     if (!overwrite && !own(doc, file)) {
       throw new Error(
-        `이미 있는 파일입니다: ${file}\n다른 이름을 쓰거나, 사용자가 덮어쓰라고 했다면 overwrite를 true로 하세요.`,
+        `이미 있는 파일입니다: ${file}\n다른 이름을 쓰거나, 사용자가 덮어쓰라고 했다면 overwrite를 켜세요.`,
       );
     }
     return file;

@@ -15,8 +15,9 @@
     "node": ">=20"
   },
   "scripts": {
-    "build:wasm": "wasm-pack build ../crates/wasm --target nodejs --out-dir ../../mcp/wasm && node -e \"fs.rmSync('wasm/.gitignore',{force:true})\"",
+    "build:wasm": "node build-wasm.mjs",
     "build": "npm run build:wasm && tsc",
+    "skill": "tsc && node skill/build.mjs",
     "test": "tsc && node --test test/*.test.js"
   },
   "dependencies": {
