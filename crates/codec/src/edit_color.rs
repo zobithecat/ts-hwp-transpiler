@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use hwp_transpiler_core::ir::IrDocument;
+use hwp_transpiler_core::ir::{IrDocument, Paragraph};
 
 use crate::export::markdown_llm::{parse_hex_color, splice_char_shape};
 use crate::inline_objects::walk_mut;
@@ -74,17 +74,39 @@ pub(crate) struct Copies {
     /// The shape the export added, and the colour.
     mark: u32,
     hex: String,
-    /// The k-th copy, `mark + 1 + k`, is of this shape.
-    of: Vec<u32>,
+    /// The k-th copy, `mark + 1 + k`, is of this shape in this colour.
+    of: Vec<(u32, String)>,
 }
 
 impl Copies {
     fn id(&mut self, base: u32) -> u32 {
-        let k = self.of.iter().position(|b| *b == base).unwrap_or_else(|| {
-            self.of.push(base);
+        self.in_color(base, self.hex.clone())
+    }
+
+    fn in_color(&mut self, base: u32, hex: String) -> u32 {
+        let k = self.of.iter().position(|b| b.0 == base && b.1 == hex).unwrap_or_else(|| {
+            self.of.push((base, hex));
             self.of.len() - 1
         });
         self.mark + 1 + k as u32
+    }
+
+    /// The paragraphs as they would be without any colour of ours: it
+    /// has no bearing on their lines.
+    pub(crate) fn without(&self, paragraphs: &[Paragraph]) -> Vec<Paragraph> {
+        let mut out = paragraphs.to_vec();
+        walk_mut(&mut out, &mut |p| {
+            let runs = &mut p.char_shape_runs;
+            if !runs.iter().any(|r| r.char_shape_id > self.mark) {
+                return;
+            }
+            for r in runs.iter_mut() {
+                let copy = r.char_shape_id.checked_sub(self.mark + 1).and_then(|k| self.of.get(k as usize));
+                r.char_shape_id = copy.map_or(r.char_shape_id, |c| c.0);
+            }
+            runs.dedup_by_key(|r| r.char_shape_id);
+        });
+        out
     }
 
     /// Add the copies to the document's shapes. If those aren't the ones
@@ -110,15 +132,15 @@ impl Copies {
             return None;
         }
         let mut copies = Vec::with_capacity(self.of.len());
-        for base in &self.of {
+        for (base, hex) in &self.of {
             let mut shape = shapes.get(*base as usize)?.clone();
-            shape.color = parse_hex_color(&self.hex);
+            shape.color = parse_hex_color(hex);
             copies.push(shape);
         }
         if let Some(bytes) = doc.unknown_streams.get_mut(header) {
             let mut xml = String::from_utf8(bytes.clone()).ok()?;
-            for (k, base) in self.of.iter().enumerate() {
-                xml = splice_char_shape(&xml, Some(*base), self.mark + 1 + k as u32, &self.hex)?;
+            for (k, (base, hex)) in self.of.iter().enumerate() {
+                xml = splice_char_shape(&xml, Some(*base), self.mark + 1 + k as u32, hex)?;
             }
             *bytes = xml.into_bytes();
         }
@@ -174,7 +196,9 @@ pub(crate) fn resolve<'a>(src: &'a str, shapes: &Shapes) -> (Cow<'a, str>, Optio
     let mut out: Vec<Cow<str>> = lines.iter().map(|l| Cow::Borrowed(*l)).collect();
     for (i, (at, r, had, _)) in records.iter().enumerate() {
         let in_runs = || {
-            let marks = |run: &str| run.split([':', '/']).nth(1) == Some(marked.as_str());
+            let marks = |run: &str| {
+                run.split([':', '/']).nth(1).is_some_and(|m| m == marked || m.starts_with('#'))
+            };
             r.runs.is_some_and(|v| v.split('|').any(marks))
         };
         if r.char_shape != marked && !in_runs() {
@@ -200,6 +224,11 @@ pub(crate) fn resolve<'a>(src: &'a str, shapes: &Shapes) -> (Cow<'a, str>, Optio
                     if let Some((_, base)) = id.split_once('/').filter(|(m, _)| *m == marked) {
                         let Ok(base) = base.parse() else { return run.to_string() };
                         return format!("{start}:{}", copies.id(base));
+                    }
+                    // So does `#RRGGBB/shape`, in a colour of its own.
+                    if let Some((hex, base)) = id.split_once('/').filter(|(m, _)| m.starts_with('#')) {
+                        let Ok(base) = base.parse() else { return run.to_string() };
+                        return format!("{start}:{}", copies.in_color(base, hex.to_string()));
                     }
                     let Ok(id) = id.trim().parse::<u32>() else { return run.to_string() };
                     if id != mark {
@@ -245,7 +274,7 @@ mod tests {
     fn after(records: &str, shapes: &str) -> (String, Vec<u32>) {
         let src = format!("{TOP}{records}");
         let (out, copies) = resolve(&src, &decode(shapes));
-        (out[TOP.len()..].to_string(), copies.map(|c| c.of).unwrap_or_default())
+        (out[TOP.len()..].to_string(), copies.map(|c| c.of.into_iter().map(|b| b.0).collect()).unwrap_or_default())
     }
 
     #[test]
@@ -269,6 +298,10 @@ mod tests {
         let (out, of) = after("TEXT[par-a,para_shape=1,char_shape=3,runs=0:9/3|2:3|4:9/5]: 가나다라마\n", "");
         assert_eq!(out, "TEXT[par-a,para_shape=1,char_shape=3,runs=0:10|2:3|4:11]: 가나다라마\n");
         assert_eq!(of, [3, 5]);
+        // In a colour of its own, whether anything is marked or not.
+        let (out, of) = after("TEXT[par-a,para_shape=1,char_shape=3,runs=0:#0000FF/3|2:3|4:9/3]: 가나다라마\n", "");
+        assert_eq!(out, "TEXT[par-a,para_shape=1,char_shape=3,runs=0:10|2:3|4:11]: 가나다라마\n");
+        assert_eq!(of, [3, 3]);
         // Only one run marked.
         let (out, of) = after("TEXT[par-a,para_shape=1,char_shape=3,runs=0:3|2:9|4:5]: 가나다라마\n", "");
         assert_eq!(out, "TEXT[par-a,para_shape=1,char_shape=3,runs=0:3|2:10|4:5]: 가나다라마\n");

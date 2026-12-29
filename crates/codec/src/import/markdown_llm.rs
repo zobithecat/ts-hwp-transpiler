@@ -669,7 +669,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
     }
     for (idx, lines) in &line_layouts {
         if let Some(section) = doc.sections.get_mut(*idx) {
-            crate::line_layout::restore(&mut section.paragraphs, lines);
+            crate::line_layout::restore(&mut section.paragraphs, lines, edit_colors.as_ref());
         }
     }
 
@@ -765,7 +765,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             align_paragraphs(&frozen.paragraphs, &mut section.paragraphs);
             // Edited paragraphs go without lines, so Hancom lays them
             // out and moves what follows; the rest keep theirs.
-            crate::line_layout::restore(&mut section.paragraphs, &lines);
+            crate::line_layout::restore(&mut section.paragraphs, &lines, None);
         }
     }
 

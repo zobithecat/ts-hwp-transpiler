@@ -383,7 +383,7 @@ pub(crate) fn escape_text(s: &str) -> String {
 /// parts on the same offsets, or `$` for the end so that a part closing
 /// the text still closes it after an edit. The shape of its run follows
 /// if that isn't the one the text there has.
-fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>, String) {
+pub(crate) fn llm_text(para: &Paragraph) -> (String, Vec<(u32, u32)>, String) {
     const PARA_TEXT: u16 = 0x0043;
     let raw_map = para
         .raw_records

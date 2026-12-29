@@ -15,6 +15,7 @@
 mod apply;
 mod change;
 mod check;
+mod color;
 mod rows;
 mod view;
 
@@ -103,7 +104,8 @@ struct Equation {
 /// One difference between the document as opened and as it is now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
-    /// `replace`, `insert`, `delete`, `insert_row` or `delete_row`.
+    /// `replace`, `insert`, `delete`, `insert_row`, `delete_row`, or
+    /// `color` with the text and its colour now.
     pub kind: &'static str,
     pub id: String,
     pub before: String,
@@ -185,13 +187,16 @@ impl Session {
         &self.assets
     }
 
-    /// What the edits so far come to, in document order; deletions last.
+    /// What the edits so far come to, in document order; colours
+    /// and then deletions last.
     pub fn changes(&self) -> Vec<Change> {
         let mut out: Vec<Change> = Vec::new();
         // The cell of a new row the last paragraph was in.
         let mut cell = "";
+        let mut colored = Vec::new();
         for n in &self.nodes {
             if let Node::Para(p) = n {
+                colored.extend(p.colored());
                 if let Some(row) = rows::new_row(&p.within) {
                     let text = view::plain(&p.text);
                     match out.iter_mut().find(|c| c.kind == "insert_row" && c.id == row) {
@@ -208,8 +213,8 @@ impl Session {
             let (kind, id, before, after) = match n {
                 Node::Para(p) if p.new => ("insert", &p.id, "", &p.text),
                 Node::Para(p) => match &p.was {
-                    Some(w) => ("replace", &p.id, w.text.as_str(), &p.text),
-                    None => continue,
+                    Some(w) if w.text != p.text => ("replace", &p.id, w.text.as_str(), &p.text),
+                    _ => continue,
                 },
                 Node::Equation(e) => match &e.was {
                     Some(w) => ("replace", &e.id, w.as_str(), &e.script),
@@ -224,6 +229,7 @@ impl Session {
                 after: view::plain(after),
             });
         }
+        out.extend(colored);
         out.extend(self.deleted.iter().cloned());
         out
     }
@@ -408,12 +414,13 @@ impl Para {
             .split('|')
             .filter_map(|r| {
                 let (at, shape) = r.split_once(':')?;
-                Some(Run { at: offset(at)?, shape: shape.split('/').last()?.parse().ok()? })
+                let color = shape.strip_prefix('#').and_then(|s| u32::from_str_radix(s.split('/').next()?, 16).ok());
+                Some(Run { at: offset(at)?, shape: shape.split('/').last()?.parse().ok()?, color })
             })
             .collect();
         if runs.is_empty() {
             let shape = get("char_shape").and_then(|v| v.parse().ok()).unwrap_or(0);
-            runs.push(Run { at: 0, shape });
+            runs.push(Run::new(0, shape));
         }
         let ctrls = get("ctrls")
             .unwrap_or("")

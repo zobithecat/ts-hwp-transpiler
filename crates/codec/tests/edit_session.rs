@@ -310,3 +310,135 @@ fn row_edits_that_do_not_fit_are_left_out() {
     let r = s.apply_json(r#"[{"op":"insert_row","after":"s0-p14-c0-r5"}]"#).unwrap();
     assert!(r.applied[0].note.as_ref().is_some_and(|n| n.contains("배경")), "{r:?}");
 }
+
+/// The colour and boldness of each piece of a paragraph.
+fn colors(doc: &IrDocument, p: &Paragraph) -> Vec<(String, u32, bool)> {
+    let units: Vec<u16> = p.text.encode_utf16().collect();
+    let runs = &p.char_shape_runs;
+    (0..runs.len())
+        .map(|i| {
+            let end = runs.get(i + 1).map_or(units.len(), |n| n.start as usize);
+            let shape = &doc.doc_info.char_shapes[runs[i].char_shape_id as usize];
+            (String::from_utf16_lossy(&units[runs[i].start as usize..end]), shape.color, shape.bold())
+        })
+        .collect()
+}
+
+#[test]
+fn text_takes_a_colour_and_stays_as_it_was() {
+    let mut s = open(Some("#FF0000"));
+    let before = read(&s);
+    let r = s
+        .apply_json(
+            r##"[{"op":"color","id":"s0-p7","old":"내부 온도를 30분","color":"#0000ff"},
+                 {"op":"color","id":"s0-p16-c0-r1","color":"#00AA00"}]"##,
+        )
+        .unwrap();
+    assert_eq!((r.applied.len(), r.skipped.len()), (2, 0), "{r:?}");
+    assert_eq!(r.applied[0].text, "색 #0000FF: 내부 온도를 30분");
+    assert_eq!(read(&s), before);
+    let changes = s.changes();
+    assert!(changes.iter().all(|c| c.kind == "color"), "{changes:?}");
+    assert_eq!((changes[0].before.as_str(), changes[0].after.as_str()), ("내부 온도를 30분", "#0000FF"));
+
+    // Asked for, so it doesn't depend on the marks.
+    for marked in [true, false] {
+        let file = s.save(marked).unwrap();
+        assert!(file.check.ok, "{:?}", file.check);
+        assert_eq!((file.check.colored, file.check.replaced), (6, 0));
+        let doc = HwpxReader.read(&file.bytes).unwrap();
+        let p = &doc.sections[0].paragraphs[7];
+        let looks = colors(&doc, p);
+        let looks: Vec<_> = looks.iter().map(|l| (l.0.as_str(), l.1, l.2)).collect();
+        let expected = [
+            ("○ 온실 ", 0, false),
+            ("내부 온도를 ", 0xFF0000, false),
+            ("30분", 0xFF0000, true),
+            (" 앞서 예측", 0, true),
+            ("하고, 통신이 끊겨도 스스로 제어하는 기술을 개발함", 0, false),
+        ];
+        assert_eq!(looks, expected);
+        let table = doc.sections[0].paragraphs[16].controls.iter().find_map(|c| match &c.kind {
+            ControlKind::Table(t) => Some(t),
+            _ => None,
+        });
+        for c in &table.unwrap().cells {
+            let green = colors(&doc, &c.paragraphs[0]).iter().all(|l| l.1 == 0x00AA00);
+            // The merged cell starts in that row, too.
+            assert_eq!(green, c.row == 1, "{}", c.paragraphs[0].text);
+        }
+    }
+
+    // Lines break where they did: a colour has no width.
+    let lines = |bytes: &[u8]| {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let xml = std::io::read_to_string(zip.by_name("Contents/section0.xml").unwrap()).unwrap();
+        xml.matches("<hp:lineseg ").count()
+    };
+    assert_eq!(lines(&s.save(false).unwrap().bytes), lines(&open(None).save(false).unwrap().bytes));
+}
+
+#[test]
+fn colours_and_edits_go_together() {
+    let mut s = open(Some("#FF0000"));
+    let r = s
+        .apply_json(
+            r##"[{"op":"color","id":"s0-p7","old":"30분 앞서","color":"#0000FF"},
+                 {"op":"replace","id":"s0-p7","old":"30분","new":"60분"},
+                 {"op":"replace","id":"s0-p7","old":"개발함","new":"만듦"},
+                 {"op":"insert","after":"s0-p7","text":"○ 새 글"},
+                 {"op":"color","id":"new-1","color":"#0000FF"},
+                 {"op":"insert_row","after":"s0-p16-c0-r3","cells":["위탁연구비","1","2","3"]},
+                 {"op":"color","id":"s0-p16-c0-n1","color":"#0000FF"}]"##,
+        )
+        .unwrap();
+    assert_eq!(r.skipped, []);
+    let (doc, p) = saved(&s, "○ 온실 내부 온도를 60분 앞서 예측하고, 통신이 끊겨도 스스로 제어하는 기술을 만듦");
+    let blue: String = colors(&doc, &p).into_iter().filter(|l| l.1 == 0xFF0000).map(|l| l.0).collect();
+    let red: String = colors(&doc, &p).into_iter().filter(|l| l.1 == 0xFF).map(|l| l.0).collect();
+    assert_eq!((blue.as_str(), red.as_str()), ("60분 앞서", "만듦"));
+    let (doc, p) = saved(&s, "○ 새 글");
+    assert_eq!(colors(&doc, &p), [("○ 새 글".to_string(), 0xFF0000, false)]);
+
+    // The words back as they were, the colour stays, and so does bold.
+    s.apply_json(
+        r#"[{"op":"replace","id":"s0-p7","old":"60분","new":"30분"},{"op":"replace","id":"s0-p7","old":"만듦","new":"개발함"}]"#,
+    )
+    .unwrap();
+    assert_eq!(s.changes().iter().filter(|c| c.id == "s0-p7").map(|c| c.kind).collect::<Vec<_>>(), ["color"]);
+    let (doc, p) = saved(&s, "○ 온실 내부 온도를 30분 앞서 예측하고, 통신이 끊겨도 스스로 제어하는 기술을 개발함");
+    let bold: String = colors(&doc, &p).into_iter().filter(|l| l.2).map(|l| l.0).collect();
+    assert_eq!(bold, "30분 앞서 예측");
+
+    // And through the Markdown.
+    let again = Session::from_markdown(&s.markdown(), s.assets()).unwrap();
+    assert_eq!(again.markdown(), s.markdown());
+}
+
+#[test]
+fn colours_that_do_not_fit_are_left_out() {
+    let mut s = open(Some("#FF0000"));
+    let whole = s.markdown();
+    let r = s
+        .apply_json(
+            r##"[{"op":"color","id":"s0-p7","color":"red"},
+                 {"op":"color","id":"s0-p7","old":"없는 글","color":"#0000FF"},
+                 {"op":"color","id":"s0-p16-c0","old":"100,000","color":"#0000FF"},
+                 {"op":"color","id":"s0-p7","old":"","color":"#0000FF"},
+                 {"op":"color","id":"s0-p99","color":"#0000FF"},
+                 {"op":"color","id":"s0-p16-c0-r99","color":"#0000FF"},
+                 {"op":"color","id":"eqn-s0-p8-c0","color":"#0000FF"}]"##,
+        )
+        .unwrap();
+    let why: Vec<&str> = r.skipped.iter().map(|x| x.reason.as_str()).collect();
+    let expected = ["#FF0000처럼", "없습니다", "2번 나옵니다", "비었습니다", "없거나", "없거나", "수식"];
+    assert_eq!(why.len(), expected.len(), "{why:?}");
+    assert!(why.iter().zip(expected).all(|(w, e)| w.contains(e)), "{why:?}");
+    assert_eq!(s.markdown(), whole);
+    let r = open(None).apply_json(r##"[{"op":"color","id":"s0-p7","color":"#0000FF"}]"##).unwrap();
+    assert_eq!(r.skipped.len(), 1);
+    // A whole table.
+    let r = s.apply_json(r##"[{"op":"color","id":"s0-p16-c0","color":"#0000FF"}]"##).unwrap();
+    assert_eq!(r.skipped, []);
+    assert!(s.save(true).unwrap().check.ok);
+}

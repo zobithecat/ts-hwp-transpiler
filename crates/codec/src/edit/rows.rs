@@ -260,7 +260,7 @@ impl Session {
                     top: false,
                     attrs,
                     text,
-                    runs: vec![Run { at: 0, shape }],
+                    runs: vec![Run::new(0, shape)],
                     ctrls: Vec::new(),
                     raw: None,
                     was: None,

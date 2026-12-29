@@ -13,6 +13,7 @@
 
 use hwp_transpiler_core::ir::{ControlKind, LineSegment, Paragraph, Section};
 
+use crate::edit_color::Copies;
 use crate::inline_objects::{layout_attr, walk, walk_mut};
 
 pub(crate) type Lines = Vec<(u64, Vec<LineSegment>)>;
@@ -117,12 +118,13 @@ pub(crate) fn collect(section: &Section) -> Lines {
 
 /// Give the paragraphs that are as they were their lines, and take them
 /// from the rest.
-pub(crate) fn restore(paragraphs: &mut [Paragraph], source: &Lines) {
+pub(crate) fn restore(paragraphs: &mut [Paragraph], source: &Lines, colors: Option<&Copies>) {
     let before: Vec<u64> = source.iter().map(|l| l.0).collect();
     let known: std::collections::HashSet<u64> = before.iter().copied().collect();
+    let plain = colors.map(|c| c.without(paragraphs));
     let [now, old] = [false, true].map(|rows| {
         let mut all = Vec::new();
-        keys(paragraphs, 0, rows, &mut all);
+        keys(plain.as_deref().unwrap_or(paragraphs), 0, rows, &mut all);
         all
     });
     let familiar = |list: &[u64]| list.iter().filter(|k| known.contains(k)).count();
@@ -246,7 +248,7 @@ mod tests {
         keys(&section.paragraphs, 0, true, &mut old);
         let old = old.into_iter().zip(&new).map(|(key, (_, lines))| (key, lines.clone())).collect();
         for source in [&new, &old] {
-            restore(&mut section.paragraphs, source);
+            restore(&mut section.paragraphs, source, None);
             let mut lines = Vec::new();
             walk(&section.paragraphs, &mut |p| lines.push(p.line_segments.clone()));
             assert!(lines.iter().eq(new.iter().map(|l| &l.1)));
