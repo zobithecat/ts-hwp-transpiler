@@ -440,6 +440,86 @@ fn cells_keep_an_open_height_and_their_name() {
     assert_in(&xml, r#" lock="1""#);
 }
 
+fn line(position: u32) -> String {
+    format!(
+        concat!(
+            r#"<hp:linesegarray><hp:lineseg textpos="0" vertpos="{}" vertsize="1000" textheight="1000" "#,
+            r#"baseline="850" spacing="600" horzpos="0" horzsize="42520" flags="393216"/></hp:linesegarray>"#,
+        ),
+        position
+    )
+}
+
+/// A paragraph with its line at `position`.
+fn laid_out(text: &str, position: u32) -> String {
+    format!("{}{}</hp:p>", p("", text).strip_suffix("</hp:p>").unwrap(), line(position))
+}
+
+#[test]
+fn only_edited_paragraphs_lose_their_lines() {
+    let cell = [laid_out("<hp:t>칸 하나</hp:t>", 10), laid_out("<hp:t>칸 둘</hp:t>", 20)].concat();
+    let body = [
+        laid_out("<hp:t>가</hp:t>", 1),
+        laid_out("<hp:t>같은 글</hp:t>", 2),
+        laid_out("<hp:t>같은 글</hp:t>", 3),
+        laid_out(&table(&cell), 4),
+        laid_out("<hp:t>나</hp:t>", 5),
+    ]
+    .concat();
+    let (_, doc) = document(&body);
+    let kept = |xml: &str| -> Vec<u32> {
+        [1, 2, 3, 10, 20, 4, 5].into_iter().filter(|n| xml.contains(&line(*n))).collect()
+    };
+    assert_eq!(kept(&rebuilt(&doc, same)), [1, 2, 3, 10, 20, 4, 5]);
+    // The table's own line is as high as the table, so it goes as well.
+    let edits: [(&str, &str, &[u32]); 3] = [
+        (": 가\n", ": 가나다라\n", &[2, 3, 10, 20, 4, 5]),
+        ("칸 하나", "칸 하나를 고침", &[1, 2, 3, 20, 5]),
+        (": 나\n", ": 나\n\nPARAGRAPH[id=new]\nTEXT: 새 문단\n", &[1, 2, 3, 10, 20, 4, 5]),
+    ];
+    for (from, to, left) in edits {
+        let edit = |md: &str| {
+            assert!(md.contains(from), "{from:?} not in {md}");
+            md.replacen(from, to, 1)
+        };
+        assert_eq!(kept(&rebuilt(&doc, edit)), left, "{to}");
+        // The same for a file that has the section as it was.
+        let (main, assets) = export(&doc, false, true);
+        assert_eq!(kept(&restore(&format!("{}\n\n{assets}", edit(&main)))), left, "{to}");
+    }
+}
+
+#[test]
+fn the_edit_colour_leaves_the_header_whole() {
+    use hwp_transpiler_codec::export::markdown_llm::inject_edit_color;
+    const HEADER: &str = "Contents/header.xml";
+    let (_, mut doc) = document(&p("", "<hp:t>글</hp:t>"));
+    let shapes = doc.doc_info.char_shapes.len();
+    let id = inject_edit_color(&mut doc, "#FF0000");
+    assert_eq!(id as usize, shapes);
+    let (main, assets) = export(&doc, true, true);
+    let check = |header: &str| {
+        assert_eq!(header.matches("<hh:charProperties").count(), 1);
+        assert_in(header, &format!(r#"<hh:charProperties itemCnt="{}">"#, shapes + 1));
+        assert_eq!(header.matches("<hh:charPr ").count(), shapes + 1);
+        assert_in(header, &format!(r##"<hh:charPr id="{id}" "##));
+        assert_eq!(header.matches(r##"textColor="#FF0000""##).count(), 1);
+    };
+    let header = |doc: &IrDocument| {
+        String::from_utf8(archive_of(doc).read_part(HEADER).unwrap()).unwrap()
+    };
+    check(&header(&import(&format!("{main}\n\n{assets}"))));
+
+    // Files from before had the list's opening tag in it twice.
+    let own = String::from_utf8(doc.unknown_streams[HEADER].clone()).unwrap();
+    let shape = format!(r#"<hh:charPr id="{id}" "#);
+    let broken = own.replace(&shape, &format!(r#"<hh:charProperties itemCnt="{shapes}">{shape}"#));
+    assert_ne!(own, broken);
+    doc.unknown_streams.insert(HEADER.into(), broken.into_bytes());
+    let (main, assets) = export(&doc, true, true);
+    check(&header(&import(&format!("{main}\n\n{assets}"))));
+}
+
 #[test]
 fn section_properties_are_written_once() {
     let (_, doc) = document("");

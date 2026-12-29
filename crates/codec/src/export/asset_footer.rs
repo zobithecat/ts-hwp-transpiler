@@ -151,6 +151,16 @@ pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
             ));
             push_data(&mut out, BYTES, bytes, no_images);
         }
+    } else if opts.llm.is_some() {
+        // Rebuilt sections break their lines where the source does,
+        // but for the paragraphs that were edited.
+        for (idx, section) in doc.sections.iter().enumerate() {
+            let lines = crate::line_layout::collect(section);
+            if !lines.is_empty() {
+                out.push_str(&format!("LINE_LAYOUT[id=section-{idx},count={}]\n", lines.len()));
+                push_data(&mut out, BYTES, crate::line_layout::encode(&lines).as_bytes(), true);
+            }
+        }
     }
     // The XML behind the body's `xml=` and `ctrls=` keys, as one JSON
     // object from key to fragment.

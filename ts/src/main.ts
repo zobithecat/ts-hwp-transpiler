@@ -110,7 +110,8 @@ const editColorEl = $<HTMLInputElement>("edit-color");
 
 /// Editable export: drop the frozen SECTION_BYTES so `md → hwpx`
 /// rebuilds each section from the (edited) paragraph records. Required
-/// for Markdown edits to actually take effect on round-trip.
+/// for Markdown edits to actually take effect on round-trip. Paragraphs
+/// that weren't edited keep the source's line breaks.
 function editModeChecked(): boolean {
   return editModeEl.checked;
 }
