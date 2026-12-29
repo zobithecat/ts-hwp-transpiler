@@ -1,14 +1,66 @@
 # ts-hwp-transpiler
 
-**한글 문서를 AI가 고칠 수 있는 Markdown으로 바꾸고, 서식을 그대로 지킨 채 다시 한글 문서로 되돌립니다.**
+**AI에게 말로 시켜 한글 문서를 고칩니다. 표, 그림, 글꼴은 그대로입니다.**
 
-### 👉 [브라우저에서 바로 써보기](https://ts-hwp-transpiler.vercel.app)
+> 계획서.hwpx 연구비 표에서 연구활동비 아래에 위탁연구비 행을 넣어줘. 1차년도 10,000 2차년도 12,000이야. 관련된 숫자도 다 맞춰줘
 
-`.hwpx`나 `.hwp` 파일을 끌어다 놓으면 됩니다. 변환은 브라우저 안에서 끝나고, 파일은 서버로 올라가지 않습니다.
+![연구비 표의 원본과 Claude가 고친 뒤. 위탁연구비 행이 들어가고 직접비 병합 칸이 한 행 늘었으며 합계 세 칸이 바뀌었다](docs/images/mcp-add-row.png)
 
-![왼쪽은 원본 연구개발계획서, 오른쪽은 AI가 Markdown을 고친 뒤 되돌린 문서. 고친 글만 빨간색이고 표, 수식, 그림, 글꼴은 그대로다](docs/images/edit-before-after.png)
+Claude Code에 위 문장을 그대로 넣어 나온 [파일](docs/examples/plan-by-claude.hwpx)을 한글 2014에서 뽑은 모습입니다. 새 행은 옆 행의 모양을 따르고, 병합된 "직접비" 칸도 한 행 늘어났습니다. 그림에는 없지만 첫 장의 총연구비도 함께 고쳤습니다. 빨간색은 검토용 표시이고, 끌 수 있습니다.
 
-오른쪽 문서는 사람이 한글에서 고친 것이 아닙니다. **Markdown의 글자만 고쳐서 되돌린 파일**을 한글 2014에서 연 모습입니다. 표, 음영, 수식, 그림, 굵은 글씨는 그대로이고, 문장이 길어진 만큼 뒤의 내용이 밀려났습니다.
+| 쓰는 방법 | 이럴 때 |
+|---|---|
+| 🤖 [**Claude에 연결하기**](#연결하기) (MCP 서버와 스킬) | 말로 시켜서 한글 문서를 바로 고치고 싶을 때 |
+| 👉 [**브라우저에서 바로 써보기**](https://ts-hwp-transpiler.vercel.app) | 설치 없이 한글 문서를 Markdown으로 바꾸고 되돌릴 때 |
+
+어느 쪽이든 문서 파일은 내 컴퓨터 안에서 처리합니다. ([어디서 도나](#어디서-도나))
+
+---
+
+## Claude에게 말로 시키기
+
+[MCP 서버](mcp/README.md)를 연결하면 Claude Code나 Claude Desktop이 `.hwpx`와 `.hwp`를 직접 열고, 고치고, `.hwpx`로 저장합니다. 작업 요령을 담은 스킬도 함께 넣습니다.
+
+- **[MCP 서버](mcp/README.md)는 손입니다.** 글을 고치고, 문단과 표의 행을 넣고 지웁니다. AI는 번호와 글만 보고, 서식은 엔진이 지킵니다. 원본은 그대로 두고 새 파일로 저장하며, 저장할 때 다시 열어 검사합니다.
+- **[`hwpx-edit` 스킬](.claude/skills/hwpx-edit/SKILL.md)은 요령입니다.** 합계와 요약표처럼 함께 바뀌어야 할 곳을 찾고, 문서의 문체를 따르고, 문서에 없는 내용은 지어내지 않고 되묻게 합니다.
+
+지어낸 [예시 계획서](docs/examples/plan.hwpx)로 Claude Code에 실제로 시켜 본 결과입니다. 시킨 말은 필요한 부분만 옮겼습니다.
+
+| 시킨 말 | 한 일 |
+|---|---|
+| "예산에서 1차년도 인건비를 1,000만원 줄이고 그만큼 1차년도 장비비로 옮겨줘" | 표의 단위가 천원인 것을 보고 10,000씩 옮김. 항목별 합계도 고치고, 총액은 그대로인 것을 확인 |
+| "성능 목표 표에서 배터리 수명 항목은 빼고, 대신 '제어 응답 시간' 항목을 맨 아래에 추가해줘" | 행을 지우고 넣은 뒤 순번을 다시 매김. 지표가 빠져 과제명과 어긋날 수 있다고 알림 |
+| "읽고 세 줄로 요약하고, 앞뒤가 안 맞는 숫자가 있는지 봐줘" | 합계를 모두 더해 보고, 22개월짜리 과제에 36개월 목표가 있는 것을 지적. 파일은 건드리지 않음 |
+| "3차년도 간접비를 5,000만원으로 해줘" | 2년짜리 과제라 3차년도가 없다며 고치지 않고 되물음 |
+
+### 연결하기
+
+Node 20 이상, Rust, [wasm-pack](https://github.com/wasm-bindgen/wasm-pack)이 필요합니다. 아직 npm에 올리지 않아 직접 빌드합니다.
+
+```sh
+git clone https://github.com/zobithecat/ts-hwp-transpiler.git
+cd ts-hwp-transpiler/mcp
+npm install
+npm run build
+
+# Claude Code에 MCP 서버 연결
+claude mcp add --scope user hwpx-edit -- node "$PWD/dist/index.js"
+
+# 스킬 넣기
+mkdir -p ~/.claude/skills && ln -s "$(cd .. && pwd)/.claude/skills/hwpx-edit" ~/.claude/skills/hwpx-edit
+```
+
+새 대화를 열고 말로 시키면 됩니다. Claude Desktop에 연결하는 법과 도구 목록은 [MCP 서버 설명](mcp/README.md)에 있습니다.
+
+### 어디서 도나
+
+| | 도는 곳 | 문서가 가는 곳 |
+|---|---|---|
+| **MCP 서버** | 내 컴퓨터. Claude가 필요할 때 켜는 작은 Node 프로그램 | 파일은 내 컴퓨터에만 있음. AI가 읽은 글은 쓰고 있는 AI 서비스로 전달됨 |
+| **웹 앱** | 내 브라우저. 웹 서버(Vercel)는 앱 파일만 내려 줌 | 변환할 때 어디로도 올라가지 않음 |
+| **명령줄** | 내 컴퓨터 | 어디로도 올라가지 않음 |
+
+세 가지 모두 같은 Rust 엔진을 씁니다. MCP 서버는 웹 앱이나 Vercel에 접속하지 않습니다.
 
 ---
 
@@ -20,7 +72,13 @@ AI에게 한글 문서를 맡기면 보통 글만 남습니다. 표가 무너지
 
 ---
 
-## 어떻게 고치나
+## Markdown으로 고치기
+
+Claude가 아닌 AI를 쓰거나 직접 고치고 싶을 때의 방법입니다.
+
+![왼쪽은 원본 연구개발계획서, 오른쪽은 AI가 Markdown을 고친 뒤 되돌린 문서. 고친 글만 빨간색이고 표, 수식, 그림, 글꼴은 그대로다](docs/images/edit-before-after.png)
+
+오른쪽은 **Markdown의 글자만 고쳐서 되돌린 파일**을 한글 2014에서 연 모습입니다. 표, 음영, 수식, 그림, 굵은 글씨는 그대로이고, 문장이 길어진 만큼 뒤의 내용이 밀려났습니다.
 
 ### 1. 한글 문서를 Markdown으로 바꿉니다
 
@@ -71,15 +129,16 @@ AI가 바꾸는 것은 `:` 뒤의 글과, 고친 곳을 표시하는 색 번호(
 | **문서 42개**의 모든 문단에 색 표시 | 글꼴이나 크기가 달라진 글자 없음 |
 | **보관 모드**로 왕복한 HWPX 13개 | 본문은 13개 모두 바이트까지 같음. 9개는 안에 든 파일 전부가 같음 |
 
-앞의 세 줄은 한글 2014에서 직접 확인했습니다. 42개 중 31개는 공개 표본 [hwp-samples](https://github.com/readasoft/hwp-samples)입니다. 코드가 바뀔 때는 자동 테스트 604개로 같은 문제가 되살아나지 않는지 봅니다.
+앞의 세 줄은 한글 2014에서 직접 확인했습니다. 42개 중 31개는 공개 표본 [hwp-samples](https://github.com/readasoft/hwp-samples)입니다. 코드가 바뀔 때는 자동 테스트 609개로 같은 문제가 되살아나지 않는지 봅니다.
 
 ### 직접 확인해 보세요
 
-위 그림에 쓴 파일입니다. 내용은 모두 지어낸 것입니다.
+그림에 쓴 파일입니다. 내용은 모두 지어낸 것입니다.
 
 - [`plan.hwpx`](docs/examples/plan.hwpx): 원본
+- [`plan-by-claude.hwpx`](docs/examples/plan-by-claude.hwpx): Claude에게 말로 시켜 고친 문서 (맨 위 그림)
 - [`plan-edited.md`](docs/examples/plan-edited.md): AI가 고친 Markdown (그림과 서식은 [`plan-edited.assets.md`](docs/examples/plan-edited.assets.md))
-- [`plan-edited.hwpx`](docs/examples/plan-edited.hwpx): 되돌린 문서
+- [`plan-edited.hwpx`](docs/examples/plan-edited.hwpx): 위 Markdown을 되돌린 문서
 
 ---
 
@@ -120,13 +179,9 @@ cargo run --release -p hwp-transpiler-codec --bin md-to-hwpx -- plan.md plan-new
 
 `--emit-roles`와 `--emit-domain-hints`를 더하면 "이 셀은 이름표, 이 셀은 값", "이 표는 예산표" 같은 정보가 함께 붙어 AI가 고칠 곳을 찾기 쉬워집니다. 전체 옵션은 `--help`로 볼 수 있습니다.
 
-### Claude Code에서
+### Claude Code에서 Markdown으로 고치기
 
 이 저장소를 Claude Code로 열면 [`/hwp-md` 스킬](.claude/skills/hwp-md/SKILL.md)을 쓸 수 있습니다. "이 hwpx에서 예산표 값만 고쳐서 다시 hwpx로 만들어줘"라고 하면 변환, 편집, 구조 검사, 복원을 차례로 합니다.
-
-### MCP 서버로 연결하기
-
-Claude Code나 Claude Desktop에 [MCP 서버](mcp/README.md)를 연결하면, Markdown을 거치지 않고 말로 시켜서 한글 문서를 바로 고칠 수 있습니다. AI는 문단 번호와 글만 보고, 서식은 엔진이 지킵니다. 바뀐 낱말에만 색을 입히고, 저장한 파일을 다시 열어 검사합니다. 함께 쓰는 [`hwpx-edit` 스킬](.claude/skills/hwpx-edit/SKILL.md)은 합계처럼 함께 바뀌어야 할 곳을 찾고, 문서에 없는 내용은 지어내지 않고 되묻게 합니다.
 
 ### 웹 앱을 로컬에서 띄우기
 
@@ -148,7 +203,7 @@ npm run dev          # http://localhost:5173
 | | kordoc | 이 도구 |
 |---|---|---|
 | **고치는 방식** | 원본 파일 안의 글자를 제자리에서 바꿈 | 문서를 Markdown으로 풀어 고친 뒤 다시 조립 |
-| **문단 넣고 빼기** | 지원하지 않고 건너뛴 항목으로 알려 줌 | 가능 |
+| **문단 넣고 빼기** | 지원하지 않고 건너뛴 항목으로 알려 줌 | 가능 (표의 행도) |
 | **실행 환경** | Node 명령줄, MCP 서버 | 브라우저, 명령줄, MCP 서버 |
 
 글자 몇 개를 바꾸는 일이면 둘 다 됩니다. 문장이 길어지고 문단이 늘어나는 편집이라면 이 도구가 맞습니다.
@@ -157,8 +212,9 @@ npm run dev          # http://localhost:5173
 
 ## 아직 안 되는 것
 
+- **표의 열과 칸 배경색**: MCP 서버로 열을 넣고 빼거나 배경색(일정표의 막대)을 바꿀 수 없습니다. 행은 됩니다.
 - **문단 안의 일부 서식**: Markdown을 직접 고칠 때, 굵은 글씨나 형광펜은 글자 수 위치로 기억합니다. 그 앞의 글 길이가 바뀌면 자리가 어긋날 수 있습니다.
-- **색 표시 단위**: Markdown을 직접 고치면 문단이나 셀의 한 줄 전체에 색이 들어갑니다. 바뀐 단어만 칠하려면 MCP 서버를 쓰세요.
+- **색 표시 단위**: Markdown을 직접 고치면 문단이나 셀의 한 줄 전체에 색이 들어갑니다. 바뀐 단어만 칠하려면 [MCP 서버](#claude에게-말로-시키기)를 쓰세요.
 - **머리말, 꼬리말, 각주**: 되돌리면 남지만 Markdown에서 고칠 수는 없습니다. 옛 `.hwp`의 것은 만든 자료로만 시험했습니다.
 - **옛 `.hwp`의 일부 모양**: 그림 글머리표는 글자로, 사각형이 아닌 글상자는 사각형으로 바뀝니다.
 - **그라데이션과 그림 채우기**: 그대로 지키지만 바꿀 수는 없습니다.
@@ -169,7 +225,7 @@ npm run dev          # http://localhost:5173
 
 ## 더 알아보기
 
-변환 엔진은 Rust로 만들었고 WebAssembly로 컴파일해 브라우저에서 돕니다. 이해하지 못한 부분은 버리지 않고 원본 그대로 지나가게 하는 것이 설계의 중심입니다. 앱의 "에디터" 탭은 [@rhwp/editor](https://www.npmjs.com/package/@rhwp/editor)를 씁니다.
+변환 엔진은 Rust로 만들었고, WebAssembly로 컴파일해 브라우저와 MCP 서버에서 돕니다. 이해하지 못한 부분은 버리지 않고 원본 그대로 지나가게 하는 것이 설계의 중심입니다. 앱의 "에디터" 탭은 [@rhwp/editor](https://www.npmjs.com/package/@rhwp/editor)를 씁니다.
 
 - [개발 과정과 기술 결정](docs/PROJECT-HISTORY.md)
 - [현재 상태](docs/memory/CURRENT.md)
