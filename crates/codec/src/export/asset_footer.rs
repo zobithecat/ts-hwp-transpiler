@@ -162,6 +162,12 @@ pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
             }
         }
     }
+    // What the edit colour's shape takes the place of in edited records.
+    if opts.llm.as_ref().is_some_and(|l| l.edit_color.is_some()) {
+        let shapes = crate::edit_color::encode(&super::markdown_llm::render_body(doc, opts));
+        out.push_str(&format!("RECORD_SHAPES[count={}]\n", shapes.lines().count()));
+        push_data(&mut out, BYTES, shapes.as_bytes(), true);
+    }
     // The XML behind the body's `xml=` and `ctrls=` keys, as one JSON
     // object from key to fragment.
     if !xml_parts.is_empty() {

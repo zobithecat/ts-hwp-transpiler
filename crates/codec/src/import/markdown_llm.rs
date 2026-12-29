@@ -83,6 +83,16 @@ pub fn looks_like_llm_format(src: &str) -> bool {
 /// produces at least one section (matching the empty-input behaviour
 /// of `from_markdown`).
 pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
+    let shapes = src
+        .split_once("\nRECORD_SHAPES[")
+        .and_then(|(_, rest)| rest.lines().find_map(|l| l.trim().strip_prefix("DATA: ")))
+        .and_then(|uri| decode_octet_stream_data_uri(uri.trim()))
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|text| crate::edit_color::decode(&text))
+        .unwrap_or_default();
+    let (src, edit_colors) = crate::edit_color::resolve(src, &shapes);
+    let src = src.as_ref();
+
     let mut doc = IrDocument::default();
     // Same 7-slot heading/styles/charShape table the GFM importer
     // builds, so heading round-trip is consistent across both MD
@@ -684,6 +694,9 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
             doc.doc_info.para_shapes = hdr.para_shapes;
             doc.doc_info.styles = hdr.styles;
         }
+    }
+    if let Some(copies) = edit_colors {
+        copies.add_to(&mut doc);
     }
 
     // Verify-gate: `SECTION_BYTES` freezes a section for byte-equal
