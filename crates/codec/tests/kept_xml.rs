@@ -521,6 +521,68 @@ fn the_edit_colour_leaves_the_header_whole() {
 }
 
 #[test]
+fn coloured_text_keeps_its_font() {
+    use hwp_transpiler_codec::export::markdown_llm::inject_edit_color;
+    let shaped = |id: u32, text: &str| {
+        p("", &format!("<hp:t>{text}</hp:t>")).replace("charPrIDRef=\"0\"", &format!("charPrIDRef=\"{id}\""))
+    };
+    let cell = shaped(3, "칸 글");
+    let (_, mut doc) = document(&[shaped(2, "큰 글"), shaped(1, "안 고친 글"), p("", &table(&cell))].concat());
+    let before = doc.doc_info.char_shapes.clone();
+    let mark = inject_edit_color(&mut doc, "#FF0000");
+    let coloured = |doc: &IrDocument| {
+        let e = to_markdown_export(
+            doc,
+            &MdOptions {
+                asset_mode: AssetMode::Split,
+                skip_section_bytes: true,
+                llm: Some(LlmOptions {
+                    edit_color: Some((mark, "#FF0000".into())),
+                    ..LlmOptions::default()
+                }),
+                ..MdOptions::default()
+            },
+        );
+        (e.main, e.assets.unwrap_or_default())
+    };
+    let (main, assets) = coloured(&doc);
+    assert_in(&assets, "RECORD_SHAPES[");
+    let mut edited = main.clone();
+    for (shape, text) in [(2, "큰 글"), (3, "칸 글")] {
+        let at = edited.find(text).unwrap();
+        let from = edited[..at].rfind(&format!("char_shape={shape}")).unwrap();
+        edited.replace_range(from..from + "char_shape=N".len(), &format!("char_shape={mark}"));
+        edited = edited.replacen(text, &format!("{text} 고침"), 1);
+    }
+    let check = |md: &str| {
+        let doc = import(md);
+        let mut xml = archive_of(&doc);
+        let section = String::from_utf8(xml.read_part(SECTION).unwrap()).unwrap();
+        let header = String::from_utf8(xml.read_part("Contents/header.xml").unwrap()).unwrap();
+        for (shape, text) in [(2usize, "큰 글 고침"), (3, "칸 글 고침")] {
+            let run = &section[..section.find(&format!("<hp:t>{text}")).unwrap()];
+            let id = &run[run.rfind("charPrIDRef=\"").unwrap() + 13..];
+            let id: usize = id[..id.find('"').unwrap()].parse().unwrap();
+            assert!(id > mark as usize);
+            let mut expected = before[shape].clone();
+            expected.color = 0x0000_00FF;
+            assert_eq!(doc.doc_info.char_shapes[id], expected, "{text}");
+            assert_eq!(header.matches(&format!("<hh:charPr id=\"{id}\" ")).count(), 1);
+        }
+        assert_in(&section, "<hp:run charPrIDRef=\"1\"><hp:t>안 고친 글");
+        let shapes = header.matches("<hh:charPr ").count();
+        assert_eq!(shapes, before.len() + 3);
+        assert_in(&header, &format!("<hh:charProperties itemCnt=\"{shapes}\">"));
+    };
+    check(&format!("{edited}\n\n{assets}"));
+    // The same with shapes from the document information, as HWP files come
+    // without a header.
+    doc.unknown_streams.remove("Contents/header.xml");
+    let (_, assets) = coloured(&doc);
+    check(&format!("{edited}\n\n{assets}"));
+}
+
+#[test]
 fn section_properties_are_written_once() {
     let (_, doc) = document("");
     let xml = rebuilt(&doc, same);

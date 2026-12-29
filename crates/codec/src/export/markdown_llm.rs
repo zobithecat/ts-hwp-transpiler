@@ -97,6 +97,24 @@ fn line(out: &mut String, s: &str) {
 /// caller must have set `opts.llm` to `Some(_)`; `to_markdown_with`
 /// routes here automatically when the option is present.
 pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
+    let mut out = render_body(doc, opts);
+    // Only Split has another file for it.
+    if opts.asset_mode != super::markdown::AssetMode::Split {
+        let footer = super::asset_footer::render_assets_block(doc, opts);
+        if !footer.is_empty() {
+            out.push('\n');
+            out.push_str(&footer);
+            while out.ends_with('\n') {
+                out.pop();
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The export without its assets block.
+pub(crate) fn render_body(doc: &IrDocument, opts: &MdOptions) -> String {
     let llm = opts.llm.clone().unwrap_or_default();
     // Editable exports (`skip_section_bytes`) have the lines in the
     // assets block instead (`line_layout`): they are no good for a
@@ -203,18 +221,6 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
         out.pop();
     }
     out.push('\n');
-    // Only Split has another file for it.
-    if opts.asset_mode != super::markdown::AssetMode::Split {
-        let footer = super::asset_footer::render_assets_block(doc, opts);
-        if !footer.is_empty() {
-            out.push('\n');
-            out.push_str(&footer);
-            while out.ends_with('\n') {
-                out.pop();
-            }
-            out.push('\n');
-        }
-    }
     out
 }
 
@@ -225,7 +231,8 @@ pub fn to_llm_markdown(doc: &IrDocument, opts: &MdOptions) -> String {
 /// `LlmOptions::edit_color` so the exporter emits the marker.
 ///
 /// The new shape clones `char_shapes[0]` (sane font metrics) and only
-/// overrides the text colour. For HWPX sources the same `<hh:charPr>` is
+/// overrides the text colour; the importer trades it for a coloured copy
+/// of the shape the paragraph had (`edit_color`). For HWPX sources the same `<hh:charPr>` is
 /// also spliced into the verbatim `Contents/header.xml` (itemCnt bumped)
 /// so it survives the importer's header reparse; HWP5 sources carry it
 /// through the `DOC_INFO` blob instead.
@@ -237,7 +244,7 @@ pub fn inject_edit_color(doc: &mut IrDocument, hex: &str) -> u32 {
 
     if let Some(bytes) = doc.unknown_streams.get_mut("Contents/header.xml") {
         if let Ok(xml) = std::str::from_utf8(bytes) {
-            if let Some(rewritten) = splice_edit_color_charpr(xml, id, hex) {
+            if let Some(rewritten) = splice_char_shape(xml, None, id, hex) {
                 *bytes = rewritten.into_bytes();
             }
         }
@@ -247,7 +254,7 @@ pub fn inject_edit_color(doc: &mut IrDocument, hex: &str) -> u32 {
 
 /// `#RRGGBB` → the `CharShape::color` packing (`color_to_hex` reads it
 /// as `R | G<<8 | B<<16`). Falls back to red on a malformed value.
-fn parse_hex_color(hex: &str) -> u32 {
+pub(crate) fn parse_hex_color(hex: &str) -> u32 {
     let h = hex.trim_start_matches('#');
     if h.len() == 6 {
         if let Ok(v) = u32::from_str_radix(h, 16) {
@@ -258,14 +265,19 @@ fn parse_hex_color(hex: &str) -> u32 {
     0x0000_00FF // red
 }
 
-/// Clone the first `<hh:charPr …>…</hh:charPr>` (or self-closing form)
-/// in the header, retag it as `id`, recolour its `textColor`, splice it
+/// Clone the `<hh:charPr …>…</hh:charPr>` (or self-closing form) whose id
+/// is `base`, or the first one, in the header, retag it as `id`, recolour its `textColor`, splice it
 /// before `</hh:charProperties>`, and bump that container's `itemCnt`.
 /// Returns `None` (leaving the header untouched) if the structure isn't
 /// found — the DOC_INFO path then still carries the shape.
-fn splice_edit_color_charpr(xml: &str, id: u32, hex: &str) -> Option<String> {
+pub(crate) fn splice_char_shape(xml: &str, base: Option<u32>, id: u32, hex: &str) -> Option<String> {
     // With the space, or it is `<hh:charProperties>` that is found.
-    let cp_start = xml.find("<hh:charPr ")?;
+    let wanted = base.map(|b| format!(" id=\"{b}\""));
+    let (cp_start, _) = xml.match_indices("<hh:charPr ").find(|(at, _)| {
+        let tag = &xml[*at..];
+        let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+        wanted.as_ref().map_or(true, |w| tag.contains(w))
+    })?;
     let after = &xml[cp_start..];
     // Element extent: self-closing `.../>` vs `</hh:charPr>`.
     let gt = after.find('>')?;
