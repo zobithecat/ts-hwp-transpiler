@@ -18,6 +18,12 @@ Claude Code에 연결하기 (`mcp` 폴더에서):
 claude mcp add --scope user hwpx-edit -- node "$PWD/dist/index.js"
 ```
 
+합계 맞추기, 문체 따르기, 못 한 것 알리기 같은 요령을 담은 스킬도 함께 넣으면 결과가 좋아집니다 (`mcp` 폴더에서):
+
+```sh
+mkdir -p ~/.claude/skills && ln -s "$(cd .. && pwd)/.claude/skills/hwpx-edit" ~/.claude/skills/hwpx-edit
+```
+
 Claude Desktop은 설정 파일(`claude_desktop_config.json`)에 적습니다.
 
 ```json
