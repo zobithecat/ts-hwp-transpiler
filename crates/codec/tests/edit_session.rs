@@ -207,3 +207,106 @@ fn rows_after_a_nested_table_say_whose_they_are() {
     let (_, after) = text.split_once("(표 s0-p12-c0의 r2c1 끝)\n").unwrap_or_else(|| panic!("{text}"));
     assert!(after.starts_with("r2c2: ±2.5 ℃"), "{after}");
 }
+
+/// The cells of the table at paragraph `at`: row, col, spans, first text.
+fn cells(doc: &IrDocument, at: usize) -> Vec<(u16, u16, u16, u16, String)> {
+    let t = doc.sections[0].paragraphs[at].controls.iter().find_map(|c| match &c.kind {
+        ControlKind::Table(t) => Some(t),
+        _ => None,
+    });
+    let cell = |c: &hwp_transpiler_core::ir::TableCell| (c.row, c.col, c.row_span, c.col_span, c.paragraphs[0].text.clone());
+    t.unwrap().cells.iter().map(cell).collect()
+}
+
+#[test]
+fn table_rows_come_and_go() {
+    let mut s = open(Some("#FF0000"));
+    // `직접비` is merged over rows 1 to 3; ids stay what they were.
+    let r = s
+        .apply_json(
+            r#"[{"op":"insert_row","after":"s0-p16-c0-r3","cells":["위탁연구비","10,000","12,000","22,000"]},
+                {"op":"delete_row","id":"s0-p16-c0-r1","old":"인건비"},
+                {"op":"insert_row","before":"s0-p16-c0-r2c1"},
+                {"op":"replace","id":"s0-p16-c0-n2c1","old":"","new":"학생인건비"},
+                {"op":"replace","id":"s0-p16-c0-r4c2","old":"36,000","new":"37,000"}]"#,
+        )
+        .unwrap();
+    assert_eq!(r.skipped, []);
+    assert_eq!(r.applied[0].id, "s0-p16-c0-n1");
+    let text = read(&s);
+    assert!(text.contains("[표 s0-p16-c0] 7행 5열\n"), "{text}");
+    assert!(text.contains("\nr1c0(4×1): 직접비 | n2c1: 학생인건비 | n2c2:  | n2c3:  | n2c4: \nr2c1: 연구"), "{text}");
+    assert!(text.contains("\nn1c1: 위탁연구비 | n1c2: 10,000 | n1c3: 12,000 | n1c4: 22,000\nr4c0(1×2): 간접비 | r4c2: 37,000"), "{text}");
+    let changes: Vec<_> = s.changes().into_iter().map(|c| (c.kind, c.id, c.before + &c.after)).collect();
+    let expected = [
+        ("insert_row", "s0-p16-c0-n2", "학생인건비 |  |  | "),
+        ("insert_row", "s0-p16-c0-n1", "위탁연구비 | 10,000 | 12,000 | 22,000"),
+        ("replace", "s0-p16-c0-r4c2-p0", "36,00037,000"),
+        ("delete_row", "s0-p16-c0-r1", "인건비 | 96,000 | 108,000 | 204,000"),
+    ];
+    assert_eq!(changes, expected.map(|(k, i, t)| (k, i.to_string(), t.to_string())));
+
+    let file = s.save(true).unwrap();
+    assert!(file.check.ok, "{:?}", file.check);
+    assert_eq!((file.check.rows_inserted, file.check.rows_deleted, file.check.inserted), (2, 1, 0));
+    let doc = HwpxReader.read(&file.bytes).unwrap();
+    let all = cells(&doc, 16);
+    let first: Vec<_> = all.iter().filter(|c| c.1 < 2).map(|c| (c.0, c.1, c.2, c.3, c.4.as_str())).collect();
+    let expected = [
+        (0, 0, 1, 2, "구분"),
+        (1, 0, 4, 1, "직접비"),
+        (1, 1, 1, 1, "학생인건비"),
+        (2, 1, 1, 1, "연구시설·장비비"),
+        (3, 1, 1, 1, "연구활동비"),
+        (4, 1, 1, 1, "위탁연구비"),
+        (5, 0, 1, 2, "간접비"),
+        (6, 0, 1, 2, "합 계"),
+    ];
+    assert_eq!(first, expected);
+    assert_eq!(all.iter().map(|c| c.2 * c.3).sum::<u16>(), 7 * 5);
+
+    // Put in and taken out again, there is nothing left of it.
+    let mut s = open(None);
+    s.apply_json(r#"[{"op":"insert_row","before":"s0-p1-c0-r1","cells":["가","나","다"]},{"op":"delete_row","id":"s0-p1-c0-n1","old":"나"}]"#).unwrap();
+    assert_eq!(s.changes(), []);
+    assert_eq!(s.markdown(), open(None).markdown());
+}
+
+#[test]
+fn rows_that_only_moved_keep_their_lines() {
+    let original = HwpxReader.read(PLAN).unwrap();
+    let mut s = Session::open(&original, None).unwrap();
+    s.apply_json(r#"[{"op":"insert_row","after":"s0-p12-c0-r2","cells":["2","가","나","다","라"]}]"#).unwrap();
+    let doc = hwp_transpiler_codec::import::markdown_llm::from_llm_markdown(&format!("{}\n\n{}", s.markdown(), s.assets())).unwrap();
+    let ControlKind::Table(t) = &doc.sections[0].paragraphs[12].controls[0].kind else { panic!() };
+    for c in &t.cells {
+        assert_eq!(c.paragraphs[0].line_segments.is_empty(), c.row == 3, "{} {}", c.row, c.paragraphs[0].text);
+    }
+}
+
+#[test]
+fn row_edits_that_do_not_fit_are_left_out() {
+    let mut s = open(None);
+    let before = s.markdown();
+    let r = s
+        .apply_json(
+            r#"[{"op":"insert_row","after":"s0-p12-c0-r4","cells":["4"]},
+                {"op":"insert_row","after":"s0-p12-c0-r0c0"},
+                {"op":"insert_row","after":"s0-p12-c0"},
+                {"op":"insert_row","after":"s0-p12-c0-r9"},
+                {"op":"insert_row","after":"s0-p5"},
+                {"op":"insert_row","cells":["가"]},
+                {"op":"delete_row","id":"s0-p0-c0-r0","old":"스마트"},
+                {"op":"delete_row","id":"s0-p16-c0-r2","old":"없는 글"},
+                {"op":"delete_row","id":"s0-p16-c0-r2","old":""}]"#,
+        )
+        .unwrap();
+    assert_eq!(r.applied, []);
+    assert_eq!(r.skipped.len(), 9);
+    assert!(r.skipped[0].reason.contains("5개입니다") && r.skipped[0].reason.contains("r4c0: 3 | r4c1: 통신"), "{r:#?}");
+    assert!(r.skipped[7].reason.ends_with("연구시설·장비비 | 62,000 | 38,000 | 100,000"), "{r:#?}");
+    assert_eq!(s.markdown(), before);
+    // A chart drawn with the backgrounds of blank cells.
+    let r = s.apply_json(r#"[{"op":"insert_row","after":"s0-p14-c0-r5"}]"#).unwrap();
+    assert!(r.applied[0].note.as_ref().is_some_and(|n| n.contains("배경")), "{r:?}");
+}

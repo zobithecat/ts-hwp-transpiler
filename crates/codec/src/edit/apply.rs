@@ -25,6 +25,20 @@ pub enum Edit {
     },
     /// Take out the paragraph that holds `old`.
     Delete { id: String, old: String },
+    /// A table row like the one it goes next to, named by its id or that
+    /// of a cell in it. `cells` has a text for each of that row's cells
+    /// that aren't merged with others above or below; without it they
+    /// are blank.
+    InsertRow {
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        before: Option<String>,
+        #[serde(default)]
+        cells: Option<Vec<String>>,
+    },
+    /// Take out the table row with a cell that holds `old`.
+    DeleteRow { id: String, old: String },
 }
 
 /// What came of a list of edits.
@@ -39,8 +53,16 @@ pub struct Applied {
     /// Which of the edits, from 0.
     pub index: usize,
     pub id: String,
-    /// The paragraph's text now; empty if it is gone.
+    /// The paragraph's or row's text now; empty if it is gone.
     pub text: String,
+    /// What the edit did that one may not expect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// `index` is for `run` to fill in.
+pub(super) fn applied(id: String, text: String) -> Applied {
+    Applied { index: 0, id, text, note: None }
 }
 
 /// An edit that was left out, and why.
@@ -54,7 +76,7 @@ pub struct Skipped {
     pub current: Option<String>,
 }
 
-type Outcome = Result<Vec<(String, String)>, String>;
+pub(super) type Outcome = Result<Vec<Applied>, String>;
 
 impl Session {
     /// Apply each edit that fits, in order, each on the result of the
@@ -79,6 +101,7 @@ impl Session {
 
     fn run(&mut self, edits: Vec<Result<Edit, (String, String)>>) -> Report {
         let mut report = Report::default();
+        let nowhere = String::new();
         for (index, edit) in edits.into_iter().enumerate() {
             let edit = match edit {
                 Ok(edit) => edit,
@@ -99,11 +122,18 @@ impl Session {
                         Err("after와 before 중 하나만 적어야 합니다".into()),
                     ),
                 },
+                Edit::InsertRow { after, before, cells } => match (after, before) {
+                    (Some(id), None) => (id, self.insert_row(id, true, cells.as_deref())),
+                    (None, Some(id)) => (id, self.insert_row(id, false, cells.as_deref())),
+                    _ => (
+                        after.as_ref().unwrap_or(&nowhere),
+                        Err("after와 before 중 하나만 적어야 합니다".into()),
+                    ),
+                },
+                Edit::DeleteRow { id, old } => (id, self.delete_row(id, old)),
             };
             match outcome {
-                Ok(done) => report
-                    .applied
-                    .extend(done.into_iter().map(|(id, text)| Applied { index, id, text })),
+                Ok(done) => report.applied.extend(done.into_iter().map(|a| Applied { index, ..a })),
                 Err(reason) => report.skipped.push(Skipped {
                     index,
                     id: id.clone(),
@@ -185,7 +215,7 @@ impl Session {
                 let was = std::mem::replace(&mut e.script, script);
                 e.was.get_or_insert(was);
                 e.raw = None;
-                (e.id.clone(), e.script.clone())
+                applied(e.id.clone(), e.script.clone())
             }
             Node::Para(p) => {
                 let marks = p.text.matches(MARK).count();
@@ -196,7 +226,7 @@ impl Session {
                 found = locate(&text, &chars(&old))?;
                 let to = found.0 + old.chars().count();
                 p.set(&text, found.0, to, &chars(&new), found.1);
-                (p.id.clone(), view::shown(&p.text, &kinds))
+                applied(p.id.clone(), view::shown(&p.text, &kinds))
             }
             Node::Raw(_) => return Err("고칠 수 없는 줄입니다".into()),
         };
@@ -240,7 +270,7 @@ impl Session {
             let id = format!("new-{}", self.inserted);
             let mut attrs = vec![(if top { "id" } else { "" }.to_string(), format!("par-{id}"))];
             attrs.extend(copied.iter().cloned());
-            done.push((id.clone(), view::plain(&line)));
+            done.push(applied(id.clone(), view::plain(&line)));
             let para = Para {
                 id,
                 within: within.clone(),
@@ -322,13 +352,13 @@ impl Session {
                 after: String::new(),
             });
         }
-        Ok(vec![(gone.id, String::new())])
+        Ok(vec![applied(gone.id, String::new())])
     }
 }
 
 impl Para {
     /// The shape most of the text has.
-    fn main_shape(&self) -> u32 {
+    pub(super) fn main_shape(&self) -> u32 {
         let len = utf16_len(&self.text);
         let mut best = (0, self.runs[0].shape);
         for r in &self.runs {
@@ -381,12 +411,12 @@ impl Para {
     }
 }
 
-fn chars(s: &str) -> Vec<char> {
+pub(super) fn chars(s: &str) -> Vec<char> {
     s.chars().collect()
 }
 
 /// XML takes no other control characters.
-fn printable(s: &str) -> Result<(), String> {
+pub(super) fn printable(s: &str) -> Result<(), String> {
     match s.chars().find(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
         Some(c) => Err(format!("쓸 수 없는 제어 문자가 있습니다: U+{:04X}", c as u32)),
         None => Ok(()),
@@ -394,7 +424,7 @@ fn printable(s: &str) -> Result<(), String> {
 }
 
 /// Where `part` is in `text`; if nowhere, where something alike is.
-fn locate_all(text: &[char], part: &[char]) -> (Vec<usize>, bool) {
+pub(super) fn locate_all(text: &[char], part: &[char]) -> (Vec<usize>, bool) {
     let all = |key: fn(char) -> char| -> Vec<usize> {
         text.windows(part.len().max(1))
             .enumerate()

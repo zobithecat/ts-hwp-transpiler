@@ -33,8 +33,9 @@ impl Hash {
 }
 
 /// One key per paragraph, in the order of `walk`. `room` is what the
-/// paragraphs are laid out in.
-fn keys(paragraphs: &[Paragraph], room: u64, out: &mut Vec<u64>) {
+/// paragraphs are laid out in. The row of a cell has no bearing on its
+/// lines, but was part of the key in files up to December 2026 (`rows`).
+fn keys(paragraphs: &[Paragraph], room: u64, rows: bool, out: &mut Vec<u64>) {
     for p in paragraphs {
         let slot = out.len();
         out.push(0);
@@ -44,7 +45,7 @@ fn keys(paragraphs: &[Paragraph], room: u64, out: &mut Vec<u64>) {
             // What is inside counts too: the line is as high as the object.
             let mut inside = |list: &[Paragraph], room: u64, h: &mut Hash| {
                 let from = out.len();
-                keys(list, room, out);
+                keys(list, room, rows, out);
                 out[from..].iter().for_each(|k| h.add(&k.to_le_bytes()));
             };
             match &c.kind {
@@ -55,8 +56,13 @@ fn keys(paragraphs: &[Paragraph], room: u64, out: &mut Vec<u64>) {
                     h.num(t.cell_spacing);
                     for cell in &t.cells {
                         let mut room = Hash(0xcbf2_9ce4_8422_2325);
-                        for n in [cell.col, cell.row, cell.col_span, cell.row_span] {
-                            room.num(n);
+                        room.num(cell.col);
+                        if rows {
+                            room.num(cell.row);
+                        }
+                        room.num(cell.col_span);
+                        if rows {
+                            room.num(cell.row_span);
                         }
                         cell.padding_hwpu.iter().for_each(|n| room.num(*n));
                         room.num(cell.width_hwpu);
@@ -100,7 +106,7 @@ pub(crate) fn collect(section: &Section) -> Lines {
         .and_then(|b| crate::hwpx::section_xml::parse_section_with_lines(b).ok());
     let paragraphs = &parsed.as_ref().unwrap_or(section).paragraphs;
     let mut all = Vec::new();
-    keys(paragraphs, 0, &mut all);
+    keys(paragraphs, 0, false, &mut all);
     let mut lines = Vec::with_capacity(all.len());
     walk(paragraphs, &mut |p| lines.push(p.line_segments.clone()));
     if lines.iter().all(Vec::is_empty) {
@@ -112,9 +118,15 @@ pub(crate) fn collect(section: &Section) -> Lines {
 /// Give the paragraphs that are as they were their lines, and take them
 /// from the rest.
 pub(crate) fn restore(paragraphs: &mut [Paragraph], source: &Lines) {
-    let mut now = Vec::new();
-    keys(paragraphs, 0, &mut now);
     let before: Vec<u64> = source.iter().map(|l| l.0).collect();
+    let known: std::collections::HashSet<u64> = before.iter().copied().collect();
+    let [now, old] = [false, true].map(|rows| {
+        let mut all = Vec::new();
+        keys(paragraphs, 0, rows, &mut all);
+        all
+    });
+    let familiar = |list: &[u64]| list.iter().filter(|k| known.contains(k)).count();
+    let now = if familiar(&old) > familiar(&now) { old } else { now };
     let mut lines = vec![None; now.len()];
     for (a, b) in matches(&before, &now) {
         lines[b] = Some(&source[a].1);
@@ -200,7 +212,8 @@ pub(crate) fn decode(text: &str) -> Lines {
 
 #[cfg(test)]
 mod tests {
-    use super::matches;
+    use super::{collect, keys, matches, restore, walk};
+    use hwp_transpiler_core::ir::Reader;
 
     fn common(a: &str, b: &str) -> String {
         let ids = |s: &str| s.bytes().map(u64::from).collect::<Vec<_>>();
@@ -222,5 +235,21 @@ mod tests {
         assert_eq!(common("abc", "xyz"), "");
         assert_eq!(common("", "abc"), "");
         assert_eq!(common("aab", "ab").len(), 2);
+    }
+
+    #[test]
+    fn takes_the_keys_of_older_files() {
+        let plan = include_bytes!("../../../docs/examples/plan.hwpx");
+        let mut section = crate::hwpx::HwpxReader.read(plan).unwrap().sections.remove(0);
+        let new = collect(&section);
+        let mut old = Vec::new();
+        keys(&section.paragraphs, 0, true, &mut old);
+        let old = old.into_iter().zip(&new).map(|(key, (_, lines))| (key, lines.clone())).collect();
+        for source in [&new, &old] {
+            restore(&mut section.paragraphs, source);
+            let mut lines = Vec::new();
+            walk(&section.paragraphs, &mut |p| lines.push(p.line_segments.clone()));
+            assert!(lines.iter().eq(new.iter().map(|l| &l.1)));
+        }
     }
 }
