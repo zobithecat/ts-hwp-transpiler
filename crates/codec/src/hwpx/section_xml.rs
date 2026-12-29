@@ -608,14 +608,16 @@ pub(crate) fn picture_basics(shell: &[String]) -> (u16, u32, u32) {
     (bin_id, or(current.0, original.0), or(current.1, original.1))
 }
 
-/// `"image12"` → `12`. Strips the literal `image` prefix that HWPX
-/// uses for `binaryItemIDRef` and parses the remainder as a decimal.
-/// Falls back to 0 for unrecognised ids — the render path checks
-/// whether the binary entry actually exists before emitting `<img>`.
+/// `"image12"` → `12`, and `"BIN000C"`, as the writer names the
+/// pictures of an HWP5 document, too. Falls back to 0 for unrecognised
+/// ids — the render path checks whether the binary entry actually
+/// exists before emitting `<img>`.
 fn parse_hwpx_bin_id(s: &str) -> u16 {
-    s.strip_prefix("image")
-        .and_then(|n| n.parse::<u16>().ok())
-        .unwrap_or(0)
+    let id = match s.strip_prefix("BIN") {
+        Some(hex) => u16::from_str_radix(hex, 16).ok(),
+        None => s.strip_prefix("image").and_then(|n| n.parse().ok()),
+    };
+    id.unwrap_or(0)
 }
 
 fn string_attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
@@ -1210,5 +1212,12 @@ mod tests {
             </hs:sec>"#;
         let s = parse_section_xml(xml.as_bytes()).expect("parse");
         assert_eq!(s.paragraphs[0].text, "kept");
+    }
+
+    #[test]
+    fn picture_ids_of_either_origin() {
+        assert_eq!(parse_hwpx_bin_id("image12"), 12);
+        assert_eq!(parse_hwpx_bin_id("BIN000C"), 12);
+        assert_eq!(parse_hwpx_bin_id("other"), 0);
     }
 }
