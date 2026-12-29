@@ -22,6 +22,8 @@ pub struct Check {
     pub deleted: usize,
     pub rows_inserted: usize,
     pub rows_deleted: usize,
+    /// Paragraphs with text that was given a colour.
+    pub colored: usize,
     pub problems: Vec<Problem>,
     /// Differences the file would have without any edits, too: what the
     /// conversion does to this document. They don't count against `ok`.
@@ -36,6 +38,15 @@ pub struct Problem {
     pub record: String,
 }
 
+/// The file for a body, and how it differs from what it is made from
+/// when read again.
+struct Written {
+    bytes: Vec<u8>,
+    doc: IrDocument,
+    read: IrDocument,
+    problems: Vec<Problem>,
+}
+
 const MOST_PROBLEMS: usize = 50;
 
 /// Where a record is, and what HWP and HWPX don't say in the same way.
@@ -47,10 +58,10 @@ impl Session {
     /// opened with if they are to be `marked`.
     pub fn save(&self, marked: bool) -> Result<Saved, IrError> {
         let mark = self.mark.as_ref().filter(|_| marked).map(|m| m.0);
-        let (bytes, doc, mut problems) = self.write(&self.body(mark))?;
+        let Written { bytes, doc, read, mut problems } = self.write(&self.body(mark))?;
         let mut conversion = Vec::new();
         if !problems.is_empty() {
-            let mut before = self.write(&self.original)?.2;
+            let mut before = self.write(&self.original)?.problems;
             let same = |a: &Problem, b: &Problem| a.kind == b.kind && placeless(&a.record) == placeless(&b.record);
             problems.retain(|p| match before.iter().position(|b| same(b, p)) {
                 Some(i) => {
@@ -61,6 +72,7 @@ impl Session {
             });
         }
         problems.extend(self.lost(&doc));
+        problems.extend(self.uncolored(&read));
         let changes = self.changes();
         let count = |kind| changes.iter().filter(|c| c.kind == kind).count();
         problems.truncate(MOST_PROBLEMS);
@@ -74,15 +86,14 @@ impl Session {
                 deleted: count("delete"),
                 rows_inserted: count("insert_row"),
                 rows_deleted: count("delete_row"),
+                colored: count("color"),
                 problems,
                 conversion,
             },
         })
     }
 
-    /// The file for a body, what it is made from, and how it differs from
-    /// that when read again.
-    fn write(&self, body: &str) -> Result<(Vec<u8>, IrDocument, Vec<Problem>), IrError> {
+    fn write(&self, body: &str) -> Result<Written, IrError> {
         let mut doc = crate::import::markdown_llm::from_llm_markdown(&join(body, &self.assets))?;
         let expected = records(&doc);
         crate::hwpx::skeleton::bundle_default_skeleton(&mut doc);
@@ -100,7 +111,7 @@ impl Session {
             let record = format!("{dangling} runs name a character shape the file doesn't have");
             problems.push(Problem { kind: "extra", record });
         }
-        Ok((bytes, doc, problems))
+        Ok(Written { bytes, doc, read, problems })
     }
 
     /// Text of the session that didn't make it into the document.

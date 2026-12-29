@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::change::{alike, carry, carry_runs, hunks, narrow, utf16_len, Run};
+use super::change::{alike, carry, carry_runs, hunks, narrow, paint, painted, utf16_len, Run};
 use super::{view, Change, Node, Para, Session, Was};
 use crate::inline_objects::MARK;
 
@@ -39,6 +39,14 @@ pub enum Edit {
     },
     /// Take out the table row with a cell that holds `old`.
     DeleteRow { id: String, old: String },
+    /// Give text a colour, `#RRGGBB`, and leave it as it is otherwise:
+    /// `old`, or all of the paragraph, cell, row or table.
+    Color {
+        id: String,
+        #[serde(default)]
+        old: Option<String>,
+        color: String,
+    },
 }
 
 /// What came of a list of edits.
@@ -131,6 +139,7 @@ impl Session {
                     ),
                 },
                 Edit::DeleteRow { id, old } => (id, self.delete_row(id, old)),
+                Edit::Color { id, old, color } => (id, self.color(id, old.as_deref(), color)),
             };
             match outcome {
                 Ok(done) => report.applied.extend(done.into_iter().map(|a| Applied { index, ..a })),
@@ -277,7 +286,7 @@ impl Session {
                 top,
                 attrs,
                 text: line,
-                runs: vec![Run { at: 0, shape }],
+                runs: vec![Run::new(0, shape)],
                 ctrls: Vec::new(),
                 raw: None,
                 was: None,
@@ -403,8 +412,14 @@ impl Para {
         }
         let was = self.was.take().unwrap_or(was);
         if was.text == self.text {
-            // Back to how it was, formatting too.
-            (self.runs, self.ctrls) = (was.runs, was.ctrls);
+            // Back to how it was, formatting too, but for the colours.
+            let len = utf16_len(&self.text);
+            let colors = painted(&self.runs, len);
+            self.runs = colors.iter().fold(was.runs.clone(), |runs, c| paint(&runs, len, c.0, c.1, c.2));
+            self.ctrls = was.ctrls.clone();
+            if !colors.is_empty() {
+                self.was = Some(was);
+            }
         } else {
             self.was = Some(was);
         }
