@@ -317,8 +317,8 @@ fn parse_one_char_pr<R: BufRead>(
                 // HWPX always emits `<hh:strikeout/>` and
                 // `<hh:underline/>` as children of `<hh:charPr>`, even
                 // when neither is applied — the `shape` attribute
-                // carries the enable state (`"NONE"` = off, anything
-                // else = on). Bold / italic are truly presence-only.
+                // carries the enable state (`"NONE"` = off; see
+                // `strikeout_draws_a_line` for the other off value). Bold / italic are truly presence-only.
                 // Setting strike/underline on every charPr by element
                 // presence alone would flip an entire document's
                 // worth of text to struck-through or underlined (real
@@ -348,7 +348,7 @@ fn parse_one_char_pr<R: BufRead>(
                     }
                 }
                 "strikeout" => {
-                    if !shape_attr_is_none(&e) {
+                    if string_attr(&e, "shape").map_or(true, |s| strikeout_draws_a_line(&s)) {
                         shape.attr |= 1 << 18;
                         if let Some(c) =
                             string_attr(&e, "color").and_then(|s| parse_hex_color(&s))
@@ -366,7 +366,7 @@ fn parse_one_char_pr<R: BufRead>(
             },
             Event::Start(e) => match local_name(&e) {
                 "strikeout" => {
-                    if !shape_attr_is_none(&e) {
+                    if string_attr(&e, "shape").map_or(true, |s| strikeout_draws_a_line(&s)) {
                         shape.attr |= 1 << 18;
                         if let Some(c) =
                             string_attr(&e, "color").and_then(|s| parse_hex_color(&s))
@@ -656,6 +656,13 @@ fn shape_attr_is_none(e: &BytesStart<'_>) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a `<hh:strikeout shape=…>` value strikes the text. `"3D"`
+/// does not: Hangul 2014 saves it on every unstruck charPr, where
+/// newer versions write `"NONE"`, and draws no line for either.
+pub(crate) fn strikeout_draws_a_line(shape: &str) -> bool {
+    !shape.eq_ignore_ascii_case("NONE") && !shape.eq_ignore_ascii_case("3D")
+}
+
 /// Decode `#RRGGBB` (or `none`) into an (R, G, B) triple.
 fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
     let s = s.trim();
@@ -814,5 +821,22 @@ mod tests {
         assert_eq!(h.char_shapes[0].underline_kind(), 0);
         assert!(h.char_shapes[1].strike(), "shape=SOLID should set strike");
         assert_ne!(h.char_shapes[1].underline_kind(), 0);
+    }
+
+    #[test]
+    fn strikeout_3d_is_plain_text() {
+        // Hangul 2014 saves every unstruck charPr as `shape="3D"` and
+        // draws no line for it.
+        let xml = r##"<hh:head xmlns:hh="h">
+            <hh:refList>
+              <hh:charProperties itemCnt="1">
+                <hh:charPr id="0" height="1000" textColor="#000000">
+                  <hh:strikeout shape="3D" color="#000000"/>
+                </hh:charPr>
+              </hh:charProperties>
+            </hh:refList>
+          </hh:head>"##;
+        let h = parse_header_xml(xml.as_bytes()).expect("parse");
+        assert!(!h.char_shapes[0].strike());
     }
 }

@@ -764,7 +764,7 @@ fn rewrite_strikeout(
     // Only touch `shape` when the on/off state actually changed: the
     // source's own value ("3D", "DASH", …) is part of the look, and
     // flattening it to SOLID draws a line Hancom didn't.
-    let was_on = attr_text(e, "shape").is_some_and(|v| !v.eq_ignore_ascii_case("NONE"));
+    let was_on = attr_text(e, "shape").is_some_and(|v| super::header_xml::strikeout_draws_a_line(&v));
     if shape.strike() != was_on {
         overrides.insert(
             "shape".to_string(),
@@ -1601,6 +1601,25 @@ mod tests {
             "unrelated attr preserved: {s}");
         // fontRef child preserved verbatim.
         assert!(s.contains("<hh:fontRef"), "fontRef preserved: {s}");
+    }
+
+    #[test]
+    fn strikeout_3d_is_kept_when_off_and_replaced_when_on() {
+        let xml = br##"<hh:head xmlns:hh="h">
+            <hh:charProperties>
+              <hh:charPr id="0" height="1000" textColor="#000000">
+                <hh:strikeout shape="3D" color="#000000"/>
+              </hh:charPr>
+            </hh:charProperties>
+          </hh:head>"##;
+        let mut doc = IrDocument::default();
+        doc.doc_info.char_shapes = vec![CharShape::default()];
+        let off = rewrite_header_xml(xml, &doc).expect("rewrite");
+        assert!(String::from_utf8_lossy(&off).contains(r#"<hh:strikeout shape="3D""#));
+
+        doc.doc_info.char_shapes[0].attr = 1 << 18;
+        let on = rewrite_header_xml(xml, &doc).expect("rewrite");
+        assert!(String::from_utf8_lossy(&on).contains(r#"<hh:strikeout shape="SOLID""#));
     }
 
     #[test]
