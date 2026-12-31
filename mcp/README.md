@@ -4,7 +4,7 @@ Claude 같은 AI가 한글 문서(`.hwp`, `.hwpx`)를 **서식, 표, 그림을 �
 
 ## 설치
 
-아직 npm에 올리지 않아서 직접 빌드해야 합니다. Node 20 이상, Rust, [wasm-pack](https://github.com/wasm-bindgen/wasm-pack)이 필요합니다.
+설치할 것 없이 쓰려면 [스킬 ZIP](#서버-없이-쓰기-스킬-zip)을 올리세요. 서버는 아직 npm에 올리지 않아서 직접 빌드해야 합니다. Node 20 이상, Rust, [wasm-pack](https://github.com/wasm-bindgen/wasm-pack)이 필요합니다.
 
 ```sh
 cd mcp
@@ -38,16 +38,18 @@ Claude Desktop은 설정 파일(`claude_desktop_config.json`)에 적습니다.
 
 > 계획서.hwpx에서 2차년도 활동비를 1,000만 원 늘리고 관련 숫자를 다 맞춰줘. 검토용이랑 색 없는 최종본 둘 다 저장해줘.
 
-## 서버 없이 쓰기 (시험판)
+## 서버 없이 쓰기: 스킬 ZIP
 
-내 컴퓨터의 MCP 서버를 쓸 수 없는 곳(웹이나 휴대폰의 Claude 등)에서는 엔진을 넣은 스킬을 올려 씁니다. 대화에 한글 파일을 첨부하면 Claude가 스킬에 든 명령으로 고칩니다. 그곳에서 코드를 실행할 수 있어야 합니다.
+가장 쉬운 설치 방법입니다. 엔진을 넣은 스킬 ZIP을 Claude에 올리고, 대화에 한글 파일을 첨부하면 Claude가 스킬에 든 명령으로 고칩니다. 그곳에서 코드를 실행할 수 있어야 합니다. 올리는 순서는 [README](../README.md#설치하기)에 있습니다.
+
+이 방법에서는 첨부한 파일이 Claude의 작업 공간으로 올라갑니다.
+
+ZIP은 [릴리스](https://github.com/zobithecat/ts-hwp-transpiler/releases/latest)에서 받거나 직접 만듭니다.
 
 ```sh
 npm run build
 npm run skill        # hwpx-edit-skill.zip 을 만듭니다
 ```
-
-이 방법에서는 첨부한 파일이 Claude의 작업 공간으로 올라갑니다.
 
 ## 도구
 
