@@ -42,7 +42,7 @@ for (const f of ["hwpx", "documents", "engine", "text"]) copy(`../dist/${f}.js`,
 for (const f of ["hwp_transpiler_wasm.js", "hwp_transpiler_wasm_bg.wasm", "package.json"]) {
   copy(`../wasm/${f}`, `engine/wasm/${f}`);
 }
-for (const f of ["LICENSE", "NOTICE", "LICENSES/Apache-2.0.txt"]) copy(`../../${f}`, f);
+for (const f of ["NOTICE", "LICENSES/Apache-2.0.txt"]) copy(`../../${f}`, f);
 fs.writeFileSync(path.join(skill, "LICENSES/rust-crates.txt"), crateLicences());
 fs.writeFileSync(path.join(skill, "engine/package.json"), '{ "type": "module" }\n');
 

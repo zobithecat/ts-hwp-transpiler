@@ -22,7 +22,7 @@
 
 ### 그 밖에
 
-- 스킬 ZIP에 라이선스와 출처(`LICENSE`, `NOTICE`, `LICENSES/`)를 함께 넣습니다.
+- 스킬 ZIP에 가져온 코드와 라이브러리의 출처(`NOTICE`, `LICENSES/`)를 함께 넣습니다.
 - README의 첫 설치 방법을 스킬 ZIP 올리기로 바꾸고, kordoc 비교를 다시 썼습니다.
 
 ## 2026-12-29
