@@ -5,7 +5,9 @@ use serde::Serialize;
 
 use super::{join, view, Node, Session};
 use crate::export::markdown::{AssetMode, LlmOptions, MdOptions};
+use crate::hwpx::section_writer::{write_section_xml, ShapeRefBounds};
 use crate::hwpx::{HwpxReader, HwpxWriter};
+use crate::import::markdown_llm::from_llm_markdown;
 
 /// A finished file and what was found on opening it again.
 pub struct Saved {
@@ -57,11 +59,23 @@ impl Session {
     /// The document as HWPX, with the changed words in the colour it was
     /// opened with if they are to be `marked`.
     pub fn save(&self, marked: bool) -> Result<Saved, IrError> {
+        // What wasn't edited stays as the source has it, unless that
+        // doesn't come out right.
+        if !self.source.is_empty() {
+            let saved = self.save_as(marked, true)?;
+            if saved.check.ok {
+                return Ok(saved);
+            }
+        }
+        self.save_as(marked, false)
+    }
+
+    fn save_as(&self, marked: bool, keep: bool) -> Result<Saved, IrError> {
         let mark = self.mark.as_ref().filter(|_| marked).map(|m| m.0);
-        let Written { bytes, doc, read, mut problems } = self.write(&self.body(mark))?;
+        let Written { bytes, doc, read, mut problems } = self.write(&self.body(mark), keep)?;
         let mut conversion = Vec::new();
         if !problems.is_empty() {
-            let mut before = self.write(&self.original)?.problems;
+            let mut before = self.write(&self.original, keep)?.problems;
             let same = |a: &Problem, b: &Problem| a.kind == b.kind && placeless(&a.record) == placeless(&b.record);
             problems.retain(|p| match before.iter().position(|b| same(b, p)) {
                 Some(i) => {
@@ -93,13 +107,16 @@ impl Session {
         })
     }
 
-    fn write(&self, body: &str) -> Result<Written, IrError> {
-        let mut doc = crate::import::markdown_llm::from_llm_markdown(&join(body, &self.assets))?;
-        let expected = records(&doc);
+    fn write(&self, body: &str, keep: bool) -> Result<Written, IrError> {
+        let mut doc = from_llm_markdown(&join(body, &self.assets))?;
+        let expected = records(&mut doc);
         crate::hwpx::skeleton::bundle_default_skeleton(&mut doc);
+        if keep {
+            self.keep_source(&mut doc)?;
+        }
         let bytes = HwpxWriter::default().write(&doc)?;
-        let read = HwpxReader.read(&bytes)?;
-        let mut problems = differences(&expected, &records(&read));
+        let mut read = HwpxReader.read(&bytes)?;
+        let mut problems = differences(&expected, &records(&mut read));
         let shapes = read.doc_info.char_shapes.len();
         let mut dangling = 0;
         for s in &read.sections {
@@ -112,6 +129,24 @@ impl Session {
             problems.push(Problem { kind: "extra", record });
         }
         Ok(Written { bytes, doc, read, problems })
+    }
+
+    /// Give the sections the source's XML where the edits left it alone.
+    /// A section that doesn't line up with the source is written anew.
+    fn keep_source(&self, doc: &mut IrDocument) -> Result<(), IrError> {
+        let base = from_llm_markdown(&join(&self.original, &self.assets))?;
+        if doc.sections.len() != self.source.len() || base.sections.len() != self.source.len() {
+            return Ok(());
+        }
+        let xml = |doc: &IrDocument, i: usize| {
+            let bytes = write_section_xml(&doc.sections[i], &doc.bin_data, &ShapeRefBounds::from_doc(doc))?;
+            String::from_utf8(bytes).map_err(|e| IrError::Invalid(e.to_string()))
+        };
+        for (i, source) in self.source.iter().enumerate() {
+            let kept = super::keep::section(source, &xml(&base, i)?, &xml(doc, i)?);
+            doc.sections[i].stream_bytes = kept.map(String::into_bytes);
+        }
+        Ok(())
     }
 
     /// Text of the session that didn't make it into the document.
@@ -155,7 +190,22 @@ fn placeless(record: &str) -> String {
 }
 
 /// A document's records without what only says where they are.
-fn records(doc: &IrDocument) -> Vec<String> {
+fn records(doc: &mut IrDocument) -> Vec<String> {
+    // Character shapes of nothing don't count. What an object has is
+    // told with the object.
+    let sections = doc.sections.clone();
+    for s in &mut doc.sections {
+        crate::inline_objects::walk_mut(&mut s.paragraphs, &mut |p| {
+            let runs = &mut p.char_shape_runs;
+            let len = p.text.encode_utf16().count() as u32;
+            let starts: Vec<u32> = runs.iter().map(|r| r.start.min(len)).collect();
+            let mut i = 0;
+            runs.retain(|_| {
+                i += 1;
+                starts.get(i) != Some(&starts[i - 1])
+            });
+        });
+    }
     let opts = MdOptions {
         llm: Some(LlmOptions::default()),
         asset_mode: AssetMode::Split,
@@ -163,8 +213,9 @@ fn records(doc: &IrDocument) -> Vec<String> {
         page_markers: false,
         ..MdOptions::default()
     };
-    crate::export::markdown_llm::render_body(doc, &opts)
-        .lines()
+    let body = crate::export::markdown_llm::render_body(doc, &opts);
+    doc.sections = sections;
+    body.lines()
         .filter(|l| !l.is_empty() && !l.starts_with("<!--"))
         .map(|l| {
             let Some((name, rest)) = l.split_once('[') else { return l.to_string() };
@@ -220,11 +271,11 @@ mod tests {
     #[test]
     fn notices_what_went_wrong() {
         let plan = include_bytes!("../../../../docs/examples/plan.hwpx");
-        let good = HwpxReader.read(plan).unwrap();
+        let mut good = HwpxReader.read(plan).unwrap();
         let s = Session::open(&good, None).unwrap();
         assert_eq!(s.lost(&good), []);
-        let expected = records(&good);
-        assert_eq!(differences(&expected, &records(&good)), []);
+        let expected = records(&mut good);
+        assert_eq!(differences(&expected, &records(&mut good)), []);
 
         // A paragraph gone, one with another shape, one cell in another place.
         let mut bad = good.clone();
@@ -238,7 +289,7 @@ mod tests {
         });
         table.unwrap().cells[3].col += 1;
         assert_eq!(s.lost(&bad), [Problem { kind: "missing", record: gone.clone() }]);
-        let found = differences(&expected, &records(&bad));
+        let found = differences(&expected, &records(&mut bad));
         let kinds = |k| found.iter().filter(|p| p.kind == k).count();
         // Two lines for the paragraph, one each for the others.
         assert_eq!((kinds("missing"), kinds("extra")), (4, 2), "{found:#?}");

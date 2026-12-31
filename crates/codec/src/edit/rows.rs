@@ -21,9 +21,9 @@ const BOTTOM: usize = 3;
 pub(super) struct Looks {
     /// Border fills by id: the four lines, and all else.
     fills: Vec<Option<([String; 4], String)>>,
-    /// The last row with a look of its own beyond its cells', by the key
-    /// of the table's `xml=`.
-    zones: std::collections::HashMap<String, u32>,
+    /// The XML behind a table's `xml=`, where that gives a look to a
+    /// block of cells at once.
+    zones: std::collections::HashMap<String, String>,
 }
 
 impl Looks {
@@ -65,9 +65,8 @@ impl Looks {
                 for c in &p.controls {
                     let ControlKind::Table(t) = &c.kind else { continue };
                     let xml = crate::xml_parts::join(&t.extra_xml);
-                    let ends = xml.split("endRowAddr=\"").skip(1);
-                    if let Some(last) = ends.filter_map(|r| r.split('"').next()?.parse().ok()).max() {
-                        looks.zones.insert(crate::xml_parts::key(&xml), last);
+                    if xml.contains(ZONE) {
+                        looks.zones.insert(crate::xml_parts::key(&xml), xml);
                     }
                 }
             });
@@ -88,6 +87,45 @@ impl Looks {
         want.0[side] = line.to_string();
         self.fills.iter().position(|f| f.as_ref() == Some(&want)).map(|i| i as u32)
     }
+}
+
+const ZONE: &str = "<hp:cellzone ";
+
+/// The zones after `row` went, or got one more next to it. The new row
+/// looks like that one, so it is in the same zones.
+fn shifted(xml: &str, row: u32, more: bool) -> String {
+    let mut pieces = xml.split(ZONE);
+    let mut out = pieces.next().unwrap_or("").to_string();
+    for piece in pieces {
+        let Some((zone, rest)) = piece.split_once("/>") else {
+            out.push_str(&format!("{ZONE}{piece}"));
+            continue;
+        };
+        let place = |name: &str| {
+            let from = zone.find(&format!("{name}=\""))? + name.len() + 2;
+            let to = from + zone[from..].find('"')?;
+            Some((from..to, zone[from..to].parse::<u32>().ok()?))
+        };
+        let (Some((from, start)), Some((to, end))) = (place("startRowAddr"), place("endRowAddr")) else {
+            out.push_str(&format!("{ZONE}{piece}"));
+            continue;
+        };
+        let moved = |at: u32| if more { at + 1 } else { at - 1 };
+        let start = if start > row { moved(start) } else { start };
+        if end >= row && !more && end == start && start == row {
+            out.push_str(rest);
+            continue;
+        }
+        let end = if end >= row { moved(end) } else { end };
+        let mut zone = zone.to_string();
+        let mut set = [(from, start), (to, end)];
+        set.sort_by_key(|(at, _)| std::cmp::Reverse(at.start));
+        for (at, value) in set {
+            zone.replace_range(at, &value.to_string());
+        }
+        out.push_str(&format!("{ZONE}{zone}/>{rest}"));
+    }
+    out.replace("<hp:cellzoneList></hp:cellzoneList>", "")
 }
 
 /// How much a border line stands out.
@@ -200,7 +238,6 @@ impl Session {
     ) -> Outcome {
         let row = self.row_of(table, place)?;
         let at = if after { row + 1 } else { row };
-        self.zones_allow(place, at)?;
         let own: Vec<usize> = (0..table.cells.len())
             .filter(|i| table.cells[*i].row == row && table.cells[*i].rows == 1)
             .collect();
@@ -305,6 +342,7 @@ impl Session {
         table.cells.extend(fresh);
         table.rows += 1;
         self.resize(table, height, true);
+        self.shift_zones(table.at, row, true);
 
         blank_fills.sort();
         blank_fills.dedup();
@@ -328,7 +366,6 @@ impl Session {
 
     fn delete_in(&mut self, table: &mut Table, place: &Place, old: &str) -> Outcome {
         let row = self.row_of(table, place)?;
-        self.zones_allow(place, row)?;
         let own = |c: &Cell| c.row == row && c.rows == 1;
         if !table.cells.iter().any(own) {
             return Err("이 행의 칸이 모두 위아래로 병합되어 있어 지울 수 없습니다".into());
@@ -394,6 +431,7 @@ impl Session {
         table.cells = left;
         table.rows -= 1;
         self.resize(table, height, false);
+        self.shift_zones(table.at, row, false);
 
         let row_id = format!("{}-{}", table.path, place.label);
         if !place.label.starts_with('n') {
@@ -471,14 +509,16 @@ impl Session {
             .ok_or_else(|| format!("{}-{}번 행이 없습니다", place.path, place.label))
     }
 
-    fn zones_allow(&self, place: &Place, at: u32) -> Result<(), String> {
-        let Some(Node::Raw(line)) = self.nodes.get(place.at) else { return Ok(()) };
-        match attr(line, "xml").and_then(|k| self.looks.zones.get(k)) {
-            Some(last) if *last >= at => {
-                Err("여러 칸에 한꺼번에 배경이나 테두리를 준 표라서 여기에서는 행을 넣거나 지울 수 없습니다".into())
-            }
-            _ => Ok(()),
-        }
+    /// Looks given to blocks of cells, after a row came or went.
+    fn shift_zones(&mut self, table: usize, row: u32, more: bool) {
+        let Some(Node::Raw(line)) = self.nodes.get_mut(table) else { return };
+        let Some(xml) = attr(line, "xml").and_then(|k| self.looks.zones.get(k)) else { return };
+        let xml = shifted(xml, row, more);
+        let key = crate::xml_parts::key(&xml);
+        set_attr(line, "xml", Some(&key));
+        let part = crate::xml_parts::Parts::from([(key.clone(), xml.clone())]);
+        crate::export::asset_footer::push_xml_parts(&mut self.assets, &part, false);
+        self.looks.zones.insert(key, xml);
     }
 
     /// Take the table's cells out; `put` puts them back in order.
@@ -599,4 +639,25 @@ fn set_attr(line: &mut String, name: &str, value: Option<&str>) {
         attrs.push(format!("{name}={v}"));
     }
     line.replace_range(from + 1..to, &attrs.join(","));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shifted;
+
+    #[test]
+    fn zones_go_with_their_rows() {
+        let zone = |from: u32, to: u32| {
+            format!(r#"<hp:cellzone startRowAddr="{from}" startColAddr="0" endRowAddr="{to}" endColAddr="0" borderFillIDRef="3"/>"#)
+        };
+        let list = |zones: &[(u32, u32)]| {
+            let zones: String = zones.iter().map(|z| zone(z.0, z.1)).collect();
+            format!("<a/>\0<hp:cellzoneList>{zones}</hp:cellzoneList>")
+        };
+        let xml = list(&[(0, 0), (1, 5), (6, 6), (7, 9)]);
+        assert_eq!(shifted(&xml, 5, true), list(&[(0, 0), (1, 6), (7, 7), (8, 10)]));
+        assert_eq!(shifted(&xml, 6, false), list(&[(0, 0), (1, 5), (6, 8)]));
+        assert_eq!(shifted(&list(&[(2, 2)]), 2, false), "<a/>\0");
+        assert_eq!(shifted("<a/>", 2, false), "<a/>");
+    }
 }

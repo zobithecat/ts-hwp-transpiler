@@ -1,8 +1,8 @@
 //! Editing by paragraph id, on the README's example document.
 
-use hwp_transpiler_codec::edit::{ReadOptions, Session};
-use hwp_transpiler_codec::hwpx::HwpxReader;
-use hwp_transpiler_core::ir::{ControlKind, IrDocument, Paragraph, Reader};
+use hwp_transpiler_codec::edit::{Edit, ReadOptions, Session};
+use hwp_transpiler_codec::hwpx::{HwpxReader, HwpxWriter};
+use hwp_transpiler_core::ir::{ControlKind, IrDocument, Paragraph, Reader, Writer};
 
 const PLAN: &[u8] = include_bytes!("../../../docs/examples/plan.hwpx");
 
@@ -441,4 +441,108 @@ fn colours_that_do_not_fit_are_left_out() {
     let r = s.apply_json(r##"[{"op":"color","id":"s0-p16-c0","color":"#0000FF"}]"##).unwrap();
     assert_eq!(r.skipped, []);
     assert!(s.save(true).unwrap().check.ok);
+}
+
+/// The first section of a file.
+fn section(bytes: &[u8]) -> String {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut out = String::new();
+    zip.by_name("Contents/section0.xml").unwrap().read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn what_was_not_edited_keeps_its_xml() {
+    const MATH: &[u8] = include_bytes!("fixtures/hwp-samples/math.hwpx");
+    for file in [PLAN, MATH] {
+        let s = Session::open(&HwpxReader.read(file).unwrap(), Some("#FF0000")).unwrap();
+        assert!(section(&s.save(true).unwrap().bytes) == section(file));
+    }
+
+    // One cell: all before its paragraph and all after it, but for the
+    // line that holds the table.
+    let mut s = open(None);
+    let edits = r#"[{"op": "replace", "id": "s0-p12-c0-r2c1", "old": "30분", "new": "60분"}]"#;
+    assert_eq!(s.apply(&serde_json::from_str::<Vec<Edit>>(edits).unwrap()).skipped, []);
+    let file = s.save(false).unwrap();
+    assert!(file.check.ok, "{:?}", file.check);
+    let (old, new) = (section(PLAN), section(&file.bytes));
+    let paragraphs = |xml: &str| xml.split("<hp:p ").map(str::to_string).collect::<Vec<_>>();
+    let (a, b) = (paragraphs(&old), paragraphs(&new));
+    assert_eq!(a.len(), b.len());
+    let other: Vec<&String> = a.iter().zip(&b).filter(|(x, y)| x != y).map(|x| x.1).collect();
+    assert_eq!(other.len(), 2, "{other:#?}");
+    assert!(other[0].contains("60분"));
+}
+
+#[test]
+fn a_comment_the_export_does_not_carry_stays() {
+    let mut doc = HwpxReader.read(PLAN).unwrap();
+    let xml = String::from_utf8(doc.sections[0].stream_bytes.clone().unwrap()).unwrap();
+    let with = xml.replacen("</hp:equation>", "<hp:shapeComment>수식입니다.</hp:shapeComment></hp:equation>", 1);
+    assert_ne!(xml, with);
+    doc.sections[0].stream_bytes = Some(with.into_bytes());
+    let mut s = Session::open(&doc, None).unwrap();
+    // The paragraph with the equation, a row, and the equation itself.
+    let edits = r#"[
+        {"op": "insert_row", "after": "s0-p16-c0-r3", "cells": ["위탁연구비", "1", "2", "3"]},
+        {"op": "replace", "id": "s0-p8", "old": "모델링함", "new": "모델로 만듦"},
+        {"op": "replace", "id": "eqn-s0-p8-c0", "old": "C", "new": "K"}
+    ]"#;
+    assert_eq!(s.apply(&serde_json::from_str::<Vec<Edit>>(edits).unwrap()).skipped, []);
+    let file = s.save(true).unwrap();
+    assert!(file.check.ok, "{:?}", file.check);
+    let new = section(&file.bytes);
+    assert!(new.contains("<hp:shapeComment>수식입니다.</hp:shapeComment></hp:equation>"));
+    assert!(new.contains("위탁연구비") && new.contains("모델로 만듦"));
+}
+
+#[test]
+fn a_note_next_to_edited_text_keeps_its_look() {
+    let mut doc = HwpxReader.read(PLAN).unwrap();
+    let xml = String::from_utf8(doc.sections[0].stream_bytes.clone().unwrap()).unwrap();
+    // One mark in the look of a cell's text, one in its own, and after
+    // them the end of the paragraph in a third.
+    let mark = |kind: &str| format!(r#"<hp:ctrl><hp:newNum num="1" numType="{kind}"/></hp:ctrl>"#);
+    let notes = format!(
+        r#"{}</hp:run><hp:run charPrIDRef="1">{}</hp:run>"#,
+        mark("FOOTNOTE"),
+        mark("ENDNOTE")
+    );
+    let at = xml.find("(30분)").unwrap();
+    let end = at + xml[at..].find("</hp:run>").unwrap();
+    let run = xml[..at].rfind("<hp:run ").unwrap();
+    let tag = &xml[run..run + xml[run..].find('>').unwrap() + 1];
+    let rest = &xml[end + "</hp:run>".len()..];
+    let with = format!(r#"{}{notes}<hp:run charPrIDRef="2"/>{rest}"#, &xml[..end]);
+    doc.sections[0].stream_bytes = Some(with.into_bytes());
+    let doc = HwpxReader.read(&HwpxWriter::default().write(&doc).unwrap()).unwrap();
+    let mut s = Session::open(&doc, Some("#FF0000")).unwrap();
+    let edits = r##"[{"op": "color", "id": "s0-p12-c0-r2c1", "color": "#0000FF"}]"##;
+    assert_eq!(s.apply(&serde_json::from_str::<Vec<Edit>>(edits).unwrap()).skipped, []);
+    for marked in [true, false] {
+        let file = s.save(marked).unwrap();
+        assert!(file.check.ok, "{:?}", file.check);
+        let new = section(&file.bytes);
+        assert!(new.contains(&format!("{tag}{notes}")));
+        // And the rest is still the source's.
+        assert!(new.contains("<hp:shapeComment>"));
+    }
+    // A mark in the look of the text it follows, where that is marked.
+    let xml = section(PLAN);
+    let at = xml.find("(30분)").unwrap();
+    let end = at + xml[at..].find("</hp:run>").unwrap();
+    let with = format!("{}{}{}", &xml[..end], mark("FOOTNOTE"), &xml[end..]);
+    let mut doc = HwpxReader.read(PLAN).unwrap();
+    doc.sections[0].stream_bytes = Some(with.into_bytes());
+    let doc = HwpxReader.read(&HwpxWriter::default().write(&doc).unwrap()).unwrap();
+    let mut s = Session::open(&doc, Some("#FF0000")).unwrap();
+    let edits = r#"[{"op": "replace", "id": "s0-p12-c0-r2c1", "old": "(30분)", "new": "한 시간 뒤"}]"#;
+    assert_eq!(s.apply(&serde_json::from_str::<Vec<Edit>>(edits).unwrap()).skipped, []);
+    let file = s.save(true).unwrap();
+    assert!(file.check.ok, "{:?}", file.check);
+    let new = section(&file.bytes);
+    assert!(new.contains(&format!("{tag}{}", mark("FOOTNOTE"))));
+    assert!(new.contains("<hp:shapeComment>"));
 }
