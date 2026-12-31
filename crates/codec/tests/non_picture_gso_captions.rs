@@ -37,7 +37,7 @@ fn walk<'a>(paras: &'a [Paragraph], out: &mut Vec<(bool, Option<String>)>) {
 #[test]
 fn trl_surfaces_captions_on_picture_and_non_picture_controls() {
     let fixture = repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     );
     let Ok(bytes) = std::fs::read(&fixture) else {
         eprintln!("skipping: TRL fixture not present");

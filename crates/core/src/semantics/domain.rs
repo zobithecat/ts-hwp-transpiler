@@ -502,7 +502,7 @@ mod tests {
     fn institution_detected_from_label_column() {
         let t = table(vec![
             cell(0, 0, "기관명"),
-            cell(0, 1, "(주)벤디트"),
+            cell(0, 1, "(주)가온테크"),
             cell(0, 2, "대표자"),
             cell(0, 3, "홍길동"),
             cell(0, 4, "사업자등록번호"),
@@ -728,7 +728,7 @@ mod tests {
         // signal, and only one cell carrying the ID.
         let t = table(vec![
             cell(0, 0, "상호"),
-            cell(0, 1, "㈜벤디트"),
+            cell(0, 1, "㈜가온테크"),
             cell(0, 2, "등록번호"),
             cell(0, 3, "123-45-67890"),
         ]);

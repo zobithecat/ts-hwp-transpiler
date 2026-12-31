@@ -27,7 +27,7 @@ fn firsts(map: &pages::PageMap) -> Vec<u32> {
 /// counted from the page restarts inside the cells' own line cache.
 #[test]
 fn trl_plan_hwp_pages() {
-    let Some(doc) = load("test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp") else {
+    let Some(doc) = load("test/rnd-plan.hwp") else {
         return;
     };
     let map = pages::page_map(&doc).expect("layout cache");
@@ -54,7 +54,7 @@ fn application_guide_hwpx_pages() {
 
 #[test]
 fn markers_land_in_both_markdown_paths() {
-    let Some(doc) = load("test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp") else {
+    let Some(doc) = load("test/rnd-plan.hwp") else {
         return;
     };
     let on = markdown::MdOptions { page_markers: true, ..Default::default() };

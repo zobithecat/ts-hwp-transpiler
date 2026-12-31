@@ -61,7 +61,7 @@ fn walk_controls(controls: &[Control], owner_text: &str, out: &mut Vec<TableDoma
 #[test]
 fn trl_proposal_tables_classify_sensibly() {
     let Ok(fixture) = std::fs::read(repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;

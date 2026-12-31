@@ -151,7 +151,7 @@ cross-format 결함 10개 발견. 단계별 ship:
   13개 stream (mimetype, section0.xml, header.xml, content.hpf, BinData/*,
   META-INF/*, Preview/*, settings.xml, version.xml) 한 byte 도 다르지
   않음.
-- HWP5 fixture (`260420-1...fin.hwp`, 5MB, 9 그림, 53 표): viewer 가
+- HWP5 fixture (`rnd-plan.hwp`, 5MB, 9 그림, 53 표): viewer 가
   열고 9개 그림 모두 표시. 페이지 수 정상화 (~3987 → 11). 단 표/body
   layout 은 원본과 다름 (아래 갭 참조).
 

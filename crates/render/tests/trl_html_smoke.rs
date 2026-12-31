@@ -20,7 +20,7 @@ fn load_trl() -> Option<hwp_transpiler_core::ir::IrDocument> {
     use hwp_transpiler_codec::hwp::HwpReader;
     use hwp_transpiler_core::ir::Reader;
     let path = repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     );
     let bytes = std::fs::read(&path).ok()?;
     HwpReader.read(&bytes).ok()
@@ -71,8 +71,8 @@ fn trl_html_has_tables_and_figures() {
     assert!(!html.contains('\u{FFFC}'));
     assert!(!html.contains('\u{F2B1}'));
 
-    // Entity escaping: the TRL fixture contains `&` in "현대건설, GS건설"
-    // style text and should escape it. Quick sanity: no lone `&` that's
+    // Entity escaping: the TRL fixture contains `&` in "A&B" style
+    // text and should escape it. Quick sanity: no lone `&` that's
     // not part of an entity.
     let lone_ampersand = html
         .match_indices('&')

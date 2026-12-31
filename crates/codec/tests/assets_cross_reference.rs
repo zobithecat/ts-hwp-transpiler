@@ -20,7 +20,7 @@ fn repo_path(rel: &str) -> std::path::PathBuf {
 #[test]
 fn trl_markdown_links_resolve_to_dumped_files() {
     let fixture_path = repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     );
     let Ok(bytes) = std::fs::read(&fixture_path) else {
         eprintln!("skipping: TRL fixture not present at {}", fixture_path.display());
@@ -87,7 +87,7 @@ fn no_assets_mode_emits_no_image_links() {
     // Regression guard: someone adding a picture-link code path without
     // checking the option would surface here.
     let fixture_path = repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     );
     let Ok(bytes) = std::fs::read(&fixture_path) else {
         eprintln!("skipping: TRL fixture not present");

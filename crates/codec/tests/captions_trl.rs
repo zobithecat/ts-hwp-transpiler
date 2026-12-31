@@ -37,7 +37,7 @@ fn walk_pictures(paras: &[Paragraph], out: &mut Vec<(u16, Option<String>)>) {
 #[test]
 fn trl_pictures_have_captions_extracted() {
     let fixture = repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     );
     let Ok(bytes) = std::fs::read(&fixture) else {
         eprintln!("skipping: TRL fixture not present");
