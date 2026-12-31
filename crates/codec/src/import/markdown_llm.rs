@@ -231,7 +231,7 @@ pub fn from_llm_markdown(src: &str) -> Result<IrDocument, IrError> {
                     }
                 } else if std::mem::take(&mut pending_xml_parts) {
                     if let Some(bytes) = decode_octet_stream_data_uri(uri.trim()) {
-                        xml_parts = serde_json::from_slice(&bytes).unwrap_or_default();
+                        xml_parts.extend(serde_json::from_slice::<crate::xml_parts::Parts>(&bytes).unwrap_or_default());
                     }
                 } else if let Some(p) = pending_asset.take() {
                     if let Some(entry) = decode_data_uri_to_binary_entry(uri.trim(), &p.source_id) {

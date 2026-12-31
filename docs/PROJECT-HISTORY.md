@@ -282,8 +282,7 @@ HWPX (3 MB, 그림 다수) 기준으로 round-trip + export 모두 통과.
   [hwplib](https://github.com/neolord0/hwplib) → Rust 파일 매핑.
 - **`docs/journal/`** — 설계 결정·기각된 대안·되돌림 기록.
   해당 디렉토리의 README가 entry 템플릿 설명.
-- **`task.md`** — 원래 미션 스펙.
 
 ## 라이선스
 
-(미정 — TBD)
+아직 정하지 않았습니다. 가져오거나 참고한 것의 출처와 조건은 [`NOTICE`](../NOTICE)에 있습니다.

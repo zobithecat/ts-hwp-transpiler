@@ -388,7 +388,7 @@ fn total_cells(doc: &IrDocument) -> usize {
 #[test]
 fn trl_fixture_reencodes_structurally() {
     let Some((_bytes, mut doc)) = load_doc(&repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;
@@ -439,7 +439,7 @@ fn cell_paragraph_header_mutation_flows_through_writer() {
     use hwp_transpiler_core::ir::{Control, ControlKind};
 
     let Some((_bytes, mut doc)) = load_doc(&repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;

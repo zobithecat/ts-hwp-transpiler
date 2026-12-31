@@ -60,6 +60,15 @@ pub fn assets_block_is_empty(doc: &IrDocument) -> bool {
 }
 
 /// A `DATA:` line and the blank one after it.
+/// The XML behind the body's `xml=` and `ctrls=` keys, as one JSON
+/// object from key to fragment. There may be several of these records.
+pub(crate) fn push_xml_parts(out: &mut String, parts: &crate::xml_parts::Parts, deflate: bool) {
+    if let Ok(json) = serde_json::to_vec(parts) {
+        out.push_str(&format!("XML_PARTS[count={}]\n", parts.len()));
+        push_data(out, "application/octet-stream", &json, deflate);
+    }
+}
+
 fn push_data(out: &mut String, mime: &str, bytes: &[u8], deflate: bool) {
     let deflated = deflate.then(|| {
         let mut e = DeflateEncoder::new(Vec::new(), Compression::default());
@@ -168,13 +177,8 @@ pub fn render_assets_block(doc: &IrDocument, opts: &MdOptions) -> String {
         out.push_str(&format!("RECORD_SHAPES[count={}]\n", shapes.lines().count()));
         push_data(&mut out, BYTES, shapes.as_bytes(), true);
     }
-    // The XML behind the body's `xml=` and `ctrls=` keys, as one JSON
-    // object from key to fragment.
     if !xml_parts.is_empty() {
-        if let Ok(json) = serde_json::to_vec(&xml_parts) {
-            out.push_str(&format!("XML_PARTS[count={}]\n", xml_parts.len()));
-            push_data(&mut out, BYTES, &json, no_images);
-        }
+        push_xml_parts(&mut out, &xml_parts, no_images);
     }
     // Verbatim non-section / non-BinData / non-mimetype streams —
     // META-INF/container.rdf, META-INF/manifest.xml, Preview/*,

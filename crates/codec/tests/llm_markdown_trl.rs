@@ -37,7 +37,7 @@ fn collect_ids(md: &str) -> Vec<String> {
 #[test]
 fn trl_llm_output_has_globally_unique_ids() {
     let fixture = repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     );
     let Ok(bytes) = std::fs::read(&fixture) else {
         eprintln!("skipping: TRL fixture not present");
@@ -97,7 +97,7 @@ fn trl_llm_with_roles_produces_mixed_distribution() {
     // government layout yields a clear majority of values with a
     // meaningful header row and some coloured label cells.
     let fixture = repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     );
     let Ok(bytes) = std::fs::read(&fixture) else {
         eprintln!("skipping: TRL fixture not present");
@@ -145,7 +145,7 @@ fn trl_llm_with_editable_splits_value_cells() {
     // non-zero; the exact ratio is left loose so classifier tuning
     // doesn't break this test.
     let fixture = repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     );
     let Ok(bytes) = std::fs::read(&fixture) else {
         eprintln!("skipping: TRL fixture not present");
@@ -195,7 +195,7 @@ fn trl_llm_with_domain_hints_tags_common_form_tables() {
     // so keyword tuning doesn't break this test, but the categories
     // must be non-empty.
     let fixture = repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     );
     let Ok(bytes) = std::fs::read(&fixture) else {
         eprintln!("skipping: TRL fixture not present");
@@ -241,7 +241,7 @@ fn trl_llm_with_domain_hints_tags_common_form_tables() {
 #[test]
 fn trl_llm_output_is_deterministic() {
     let fixture = repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     );
     let Ok(bytes) = std::fs::read(&fixture) else {
         eprintln!("skipping: TRL fixture not present");

@@ -647,6 +647,19 @@ fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: 
             .get(i + 1)
             .map(|r| at(r.start))
             .unwrap_or(total);
+        // An element whose shape no run has here, since the text before it
+        // was given another, gets a run of its own.
+        let start = at(run.start);
+        let here = para.char_shape_runs[i..].iter().take_while(|r| at(r.start) == start);
+        let shapes: Vec<u32> = here.map(|r| r.char_shape_id).collect();
+        while let Some((Inline::Xml(xml), o, Some(shape))) = inline.get(placed) {
+            if (*o).min(total) != start || shapes.contains(shape) || stands_in_text(xml) {
+                break;
+            }
+            let own = &inline[placed..placed + 1];
+            emit_run_with_range(out, *shape, (start, start, &text_u16), own, bin_lookup);
+            placed += 1;
+        }
         let is_last = i + 1 == para.char_shape_runs.len();
         // Objects anchored in this run; the last one takes what's left.
         // Where runs meet, an element goes to the one of its shape.
@@ -663,7 +676,7 @@ fn emit_paragraph_as_split_runs(para: &Paragraph, out: &mut String, bin_lookup: 
         emit_run_with_range(
             out,
             run.char_shape_id,
-            (at(run.start), end, &text_u16),
+            (start, end, &text_u16),
             &inline[placed..upto],
             bin_lookup,
         );

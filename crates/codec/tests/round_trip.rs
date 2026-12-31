@@ -49,7 +49,7 @@ fn blank_hwp_per_stream_match() {
 #[test]
 fn trl_report_per_stream_match() {
     assert_fixture_roundtrips(&repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     ));
 }
 
@@ -82,7 +82,7 @@ fn trl_picture_controls_populate_from_gso_chain() {
     use hwp_transpiler_core::ir::ControlKind;
 
     let Ok(fixture) = std::fs::read(repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;
@@ -127,7 +127,7 @@ fn trl_picture_controls_populate_from_gso_chain() {
 #[test]
 fn trl_bin_data_populates_typed_slot() {
     let Ok(fixture) = std::fs::read(repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;
@@ -294,7 +294,7 @@ fn markdown_export_trl() {
     use hwp_transpiler_codec::export::markdown;
 
     let Ok(fixture) = std::fs::read(repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;
@@ -369,7 +369,7 @@ fn fixture_body_text_parses_paragraphs() {
 #[test]
 fn fixture_tables_populate_from_trl() {
     let Ok(fixture) = std::fs::read(repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;
@@ -452,7 +452,7 @@ fn diag_raw_section_records() {
     use hwp_transpiler_codec::hwp::streams::{doc_info, record};
 
     let Ok(fixture) = std::fs::read(repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         return;
     };
@@ -495,7 +495,7 @@ fn diag_dump_records_around_first_table() {
     use hwp_transpiler_core::ir::ControlKind;
 
     let Ok(fixture) = std::fs::read(repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;
@@ -536,7 +536,7 @@ fn fixture_controls_surface_in_trl() {
     use std::collections::BTreeMap;
 
     let Ok(fixture) = std::fs::read(repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;
@@ -577,7 +577,7 @@ fn fixture_controls_surface_in_trl() {
 #[test]
 fn fixture_paragraph_runs_and_segments() {
     let Ok(fixture) = std::fs::read(repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;
@@ -656,7 +656,7 @@ fn fixture_paragraph_runs_and_segments() {
 #[test]
 fn trl_body_text_parses_paragraphs() {
     let Ok(fixture) = std::fs::read(repo_path(
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     )) else {
         eprintln!("skipping: TRL fixture not present");
         return;

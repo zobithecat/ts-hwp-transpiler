@@ -8,7 +8,7 @@
 
 - `test/fixture.hwp` (22,528 B) — 한컴 오피스 "빈 문서" 저장 (Java 런타임
   없어서 hwplib 경로 우회)
-- `test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp`
+- `test/rnd-plan.hwp`
   (5,144,576 B) — 실제 국가 R&D 계획서. 9개 임베디드 이미지 + 복잡한 표.
 
 ## 발견
@@ -17,7 +17,7 @@
 
 ```
 test/fixture.hwp                                     9 streams, all =
-test/260420-1. ...TRL점프업...대진대_수정_1430_fin   18 streams, all =
+test/rnd-plan.hwp                                   18 streams, all =
 ```
 
 스트림 구성 (실측 HWP에서 확인된 고정 셋):

@@ -8,7 +8,7 @@
 //!
 //! Target streams with `FileHeader.compressed = 1`:
 //!   - `test/fixture.hwp` (hwplib-produced small compressed fixture)
-//!   - `test/260420-1. 연구개발계획서...hwp` (TRL, large real-world)
+//!   - `test/rnd-plan.hwp` (TRL, large real-world)
 //!
 //! Both are gitignored, so we skip gracefully when absent and print
 //! what we could observe. `fixtures/blank.hwp` is skipped entirely —
@@ -107,7 +107,7 @@ fn deflate_byte_equality_experiment() {
 
     for rel in [
         "test/fixture.hwp",
-        "test/260420-1. 연구개발계획서(서식)[TRL점프업 1단계]_대진대_수정_1430_fin.hwp",
+        "test/rnd-plan.hwp",
     ] {
         let path = repo_path(rel);
         let Some(hwplib) = docinfo_compressed(&path) else {

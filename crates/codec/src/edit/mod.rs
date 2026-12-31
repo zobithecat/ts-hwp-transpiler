@@ -16,12 +16,13 @@ mod apply;
 mod change;
 mod check;
 mod color;
+mod keep;
 mod rows;
 mod view;
 
 use std::collections::HashSet;
 
-use hwp_transpiler_core::ir::{IrDocument, IrError};
+use hwp_transpiler_core::ir::{IrDocument, IrError, Section};
 use serde::Serialize;
 
 use crate::export::asset_footer::FORMAT_HEADER_ASSETS;
@@ -56,6 +57,8 @@ pub struct Session {
     new_rows: u32,
     /// Merged cells that no longer start in the row their id names.
     moved: HashSet<String>,
+    /// The sections as the source has them, if that is an HWPX.
+    source: Vec<String>,
 }
 
 /// The lines of the export's body, those with text taken apart.
@@ -132,7 +135,13 @@ impl Session {
             ..MdOptions::default()
         };
         let files = to_markdown_export(doc, &opts);
-        Self::new(&files.main, files.assets.unwrap_or_default(), doc)
+        let mut session = Self::new(&files.main, files.assets.unwrap_or_default(), doc)?;
+        let xml = |s: &Section| {
+            let bytes = s.stream_bytes.as_ref().filter(|b| crate::hwpx::writer::looks_like_xml(b))?;
+            String::from_utf8(bytes.clone()).ok()
+        };
+        session.source = doc.sections.iter().map(xml).collect::<Option<_>>().unwrap_or_default();
+        Ok(session)
     }
 
     /// Open an export: the body, and its assets file if it has one.
@@ -160,6 +169,7 @@ impl Session {
             looks: rows::Looks::of(doc),
             new_rows: 0,
             moved: HashSet::new(),
+            source: Vec::new(),
         })
     }
 
@@ -427,7 +437,11 @@ impl Para {
             .split('|')
             .filter_map(|c| {
                 let (at, rest) = c.split_once(':')?;
-                Some((offset(at)?, rest.to_string()))
+                let at = offset(at)?;
+                // Its look, also where that is the one of the text there:
+                // the text may get another.
+                let here = runs.iter().rev().find(|r| r.at <= at).map_or(0, |r| r.shape);
+                Some((at, if rest.contains(':') { rest.to_string() } else { format!("{rest}:{here}") }))
             })
             .collect();
         Self {
@@ -458,8 +472,17 @@ impl Para {
         };
         let runs = change::runs_attr(&self.runs, change::utf16_len(&self.text), &changed, mark);
         let offset = |at: u32| if at == u32::MAX { "$".to_string() } else { at.to_string() };
-        let ctrls: Vec<String> =
-            self.ctrls.iter().map(|(at, rest)| format!("{}:{rest}", offset(*at))).collect();
+        let looks: Vec<(u32, &str)> = match runs.is_empty() {
+            true => Vec::new(),
+            false => runs.split('|').filter_map(|r| r.split_once(':')).map(|r| (r.0.parse().unwrap_or(u32::MAX), r.1)).collect(),
+        };
+        let first = self.runs[0].shape.to_string();
+        let ctrls = self.ctrls.iter().map(|(at, rest)| {
+            let here = looks.iter().rev().find(|r| r.0 <= *at).map_or(first.as_str(), |r| r.1);
+            let (key, shape) = rest.split_once(':').unwrap_or((rest, ""));
+            if here == shape { format!("{}:{key}", offset(*at)) } else { format!("{}:{rest}", offset(*at)) }
+        });
+        let ctrls: Vec<String> = ctrls.collect();
         let mut attrs = Vec::new();
         for (k, v) in &self.attrs {
             match k.as_str() {
